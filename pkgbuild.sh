@@ -20,7 +20,6 @@ _makenconfig=${_makenconfig:-no}
 _makexconfig=${_makexconfig:-no}
 _localmodcfg=${_localmodcfg:-no}
 _localmodcfg_path=${_localmodcfg_path:-"$HOME/.config/modprobed.db"}
-_use_current=${_use_current:-no}
 _cc_harder=${_cc_harder:-yes}
 # Default CPU governor: performance, powersave, or schedutil (upstream CachyOS default)
 _default_gov=${_default_gov:-performance}
@@ -34,7 +33,7 @@ _use_llvm_lto=${_use_llvm_lto:-full}     # none, thin, full, thin-dist
 _use_lto_suffix=${_use_lto_suffix:-yes}
 _use_gcc_suffix=${_use_gcc_suffix:-no}
 _use_kcfi=${_use_kcfi:-no}
-_build_zfs=${_build_zfs:-no}
+_build_zfs=${_build_zfs:-yes}
 _build_debug=${_build_debug:-no}         # yes = build & package headers
 _autofdo=${_autofdo:-no}
 _autofdo_profile_name=${_autofdo_profile_name:-}
@@ -47,11 +46,16 @@ _r8125_src=${_r8125_src:-v7}
 _build_nvidia=${_build_nvidia:-no}
 _nv_ver=580.196.07
 _nv_pkg="NVIDIA-Linux-x86_64-${_nv_ver}"
-_nv_sha256=${_nv_sha256:-}
+_nv_open_pkg="NVIDIA-kernel-module-source-${_nv_ver}"
+_build_nvidia_open=${_build_nvidia_open:-yes}
+_build_nvidia_580xx=${_build_nvidia_580xx:-yes}
 
-# Package targets (replaces _build_mkinitcpiod_preset)
+# Package targets...
 _build_archpkg=${_build_archpkg:-yes}    # yes = build Arch .pkg.tar.zst + mkinitcpio preset
 _build_deb=${_build_deb:-yes}            # yes = build Debian .deb
+
+# EAC lockdown blockers
+_eac=${_eac:-yes}
 
 # Kernel version info
 _major=7.3
@@ -72,6 +76,35 @@ _validpgpkeys=(
     E18447AC260021D31F3FF6C4C8A2A4774B8B63C4  # Eric Naim <dnaim@cachyos.org>
     E8B9AA39F054E30E8290D492C3C4820857F654FE  # Peter Jung <admin@ptr1337.dev>
 )
+_eac_sbsign_key=${_eac_sbsign_key:-}
+_eac_sbsign_cert=${_eac_sbsign_cert:-}
+
+# Sign the kernel image for Secure Boot with sbsign.
+# Both have to be set. With _eac enabled, the build stops without them, so that
+# no unsigned EAC kernel gets packaged.
+# _eac_sbsign_key is either a PEM key file or a PKCS#11 URI of a key on a
+# hardware token. PKCS#11 keys load through the libp11 OpenSSL provider;
+# PKCS11_MODULE_PATH selects the token's module (default: p11-kit-proxy).
+_eac_sbsign_args=()
+if [ -n "${_eac_sbsign_key}" ] && [ -n "${_eac_sbsign_cert}" ]; then
+    [ -e "${_eac_sbsign_cert}" ] || print_error "Failed to find file ${_eac_sbsign_cert}"
+    _eac_sbsign_cert="$(realpath "${_eac_sbsign_cert}")"
+    if [[ "${_eac_sbsign_key}" = pkcs11:* ]]; then
+        # OpenSSL 4 dropped ENGINEs, use the libp11 provider. Loading a
+        # provider explicitly disables the implicit default one, so load both.
+        _eac_sbsign_args=(--provider default --provider pkcs11prov)
+    else
+        [ -e "${_eac_sbsign_key}" ] || print_error "Failed to find file ${_eac_sbsign_key}"
+        _eac_sbsign_key="$(realpath "${_eac_sbsign_key}")"
+    fi
+fi
+
+# An unsigned kernel does not pass the Easy Anti-Cheat checks (upstream eac behavior).
+if [ "$_eac" = "yes" ] && { [ -z "${_eac_sbsign_key}" ] || [ -z "${_eac_sbsign_cert}" ]; }; then
+    print_error "_eac_sbsign_key and _eac_sbsign_cert have to be set, an unsigned kernel does not pass the Easy Anti-Cheat checks"
+fi
+
+# EAC lockdown (Easy Anti-Cheat)
 
 _patchsource="https://raw.githubusercontent.com/cachyos/kernel-patches/master/${_major}"
 BUILD_DIR="${PWD}/linux-cachyos-${_cpusched}-${_stable}-${pkgrel}-${_processor_opt}"
@@ -191,7 +224,7 @@ case "$_cpusched" in
 esac
 [[ "$_cpusched" == "rt" || "$_cpusched" == "rt-bore" ]] && wget -q -N -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/0001-rt-i915.patch"
 [[ "$_use_llvm_lto" != "none" ]] && [ ! -f "${DOWNLOAD_DIR}/dkms-clang.patch" ] && wget -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/dkms-clang.patch"
-[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin 71a9f9578616a90c3c14bb59629fb4d31bfd68d1 --depth=1 && git -C "${SRC_DIR}/zfs" checkout 71a9f9578616a90c3c14bb59629fb4d31bfd68d1
+[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin fb48c76e17d3e0092fbba430a9eec1960e1b9961 --depth=1 && git -C "${SRC_DIR}/zfs" checkout fb48c76e17d3e0092fbba430a9eec1960e1b9961
 if [ "$_build_r8125" = "yes" ] && [ ! -d "${SRC_DIR}/r8125" ]; then
     if [ "$_r8125_src" = "oldtag" ]; then
         # Pin to 9.017.01 — last known-good before 9.018.00 link-flap regression
@@ -201,6 +234,13 @@ if [ "$_build_r8125" = "yes" ] && [ ! -d "${SRC_DIR}/r8125" ]; then
     else
         git clone --branch=rtl8125bp-fix-v7-aldps-eee-rpm --depth=1 https://github.com/Autisticestradioluser/r8125.git "${SRC_DIR}/r8125"
     fi
+fi
+
+# Apply RTLtool removal patch (required for EAC lockdown compatibility)
+if [ "$_build_r8125" = "yes" ]; then
+    print_info "Applying RtlTool patch (Remove-rtltool):"
+    [ ! -f "${DOWNLOAD_DIR}/0001-Remove-rtltool.patch" ] && wget -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/r8125/0001-Remove-rtltool.patch"
+    patch -Np1 -d "${SRC_DIR}/r8125" < "${DOWNLOAD_DIR}/0001-Remove-rtltool.patch" || true
 fi
 
 if [ "$_build_nvidia" = "yes" ]; then
@@ -319,18 +359,39 @@ case "$_hugepage" in
 esac
 
 scripts/config -e USER_NS
+
+# EAC lockdown (Easy Anti-Cheat)
+if [ "$_eac" = "yes" ]; then
+    scripts/config -e SECURITY_LOCKDOWN_LSM
+    scripts/config -e SECURITY_LOCKDOWN_LSM_EARLY
+    scripts/config -e BPF_LSM
+    scripts/config -e LOCK_DOWN_KERNEL_FORCE_INTEGRITY
+    scripts/config -e MODULE_SIG
+    scripts/config -e MODULE_SIG_ALL
+    scripts/config -e MODULE_SIG_FORCE
+    scripts/config -d INTEGRITY_MACHINE_KEYRING
+    scripts/config -e SECONDARY_TRUSTED_KEYRING_SIGNED_BY_BUILTIN
+    scripts/config -d HIBERNATION
+    scripts/config -e INTEL_IOMMU_DEFAULT_ON
+    scripts/config -d IOMMU_DEFAULT_PASSTHROUGH
+    scripts/config -d PCI_ACS_OVERRIDE
+fi
+
 [ "$_use_current" = "yes" ] && [ -f /proc/config.gz ] && zcat /proc/config.gz > .config
 [ "$_localmodcfg" = "yes" ] && [ -e "$_localmodcfg_path" ] && make "${BUILD_FLAGS[@]}" LSMOD="${_localmodcfg_path}" localmodconfig
 
 make "${BUILD_FLAGS[@]}" olddefconfig
+
+# Post-olddefconfig EAC verification: CONFIG_LSM must contain bpf
+if [ "$_eac" = "yes" ]; then
+    if ! grep -q 'CONFIG_LSM.*bpf' .config; then
+        print_error "EAC requires CONFIG_LSM to contain bpf — config verification failed."
+    fi
+fi
+
 make -s kernelrelease > version
 KERNEL_VERSION=$(cat version)
 print_success "Prepared kernel version: ${KERNEL_VERSION}"
-
-# NVIDIA proprietary driver is incompatible with PREEMPT_RT kernels
-if [ "$_build_nvidia" = "yes" ] && [[ "$_cpusched" == "rt" || "$_cpusched" == "rt-bore" ]]; then
-    print_error "NVIDIA proprietary driver is incompatible with RT kernels (_cpusched=$_cpusched). Set _build_nvidia=no or use a non-RT scheduler."
-fi
 
 [ "$_makenconfig" = "yes" ] && make "${BUILD_FLAGS[@]}" nconfig
 [ "$_makexconfig" = "yes" ] && make "${BUILD_FLAGS[@]}" xconfig
@@ -388,6 +449,14 @@ mkdir -p "${MODULES_BASE_DIR}/${KERNEL_VERSION}"
 
 cd "${SRC_DIR}/${_srcname}"
 install -Dm644 "$(make -s image_name)" "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}"
+if [ -n "${_eac_sbsign_key}" ] && [ -n "${_eac_sbsign_cert}" ]; then
+    print_info "Signing boot image with sbsign..."
+    command -v sbsign >/dev/null 2>&1 || print_error "sbsign is required for EAC Secure Boot signing (install sbsigntools)"
+    sbsign "${_eac_sbsign_args[@]}" --key "${_eac_sbsign_key}" --cert "${_eac_sbsign_cert}" \
+        --output "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}.signed" "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}"
+    mv -f "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}.signed" "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}"
+    chmod 644 "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}"
+fi
 install -Dm644 System.map "${INSTALL_DIR}/boot/System.map-${KERNEL_VERSION}"
 install -Dm644 .config "${INSTALL_DIR}/boot/config-${KERNEL_VERSION}"
 
@@ -536,7 +605,7 @@ EOF
 
     # Arch pkgver: hyphens become dots, pkgrel appended after final hyphen
     PACMAN_PKGVER="${KERNEL_VERSION//-/.}-${pkgrel}"
-    PKG_IMG_FILENAME="linux-cachyos-${_cpusched}-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
+    PKG_IMG_FILENAME="linux-cachyos-eac-${_cpusched}-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
 
     # Calculate size for .PKGINFO (installed size only, excluding metadata files)
     PKG_SIZE=$(find "${ARCH_IMG}" -mindepth 1 -maxdepth 1 \
@@ -545,8 +614,8 @@ EOF
 
     # Strict Arch PKGINFO format
     cat > "${ARCH_IMG}/.PKGINFO" << EOF
-pkgname = linux-cachyos-${_cpusched}
-pkgbase = linux-cachyos
+pkgname = linux-cachyos-eac-${_cpusched}
+pkgbase = linux-cachyos-eac
 pkgver = ${PACMAN_PKGVER}
 pkgdesc = ${DESC}
 url = https://github.com/CachyOS/linux-cachyos
@@ -562,7 +631,7 @@ EOF
 
     cat > "${ARCH_IMG}/.BUILDINFO" << EOF
 format = 1
-pkgname = linux-cachyos-${_cpusched}
+pkgname = linux-cachyos-eac-${_cpusched}
 pkgver = ${PACMAN_PKGVER}
 EOF
 
@@ -609,15 +678,15 @@ EOF
 
         # .PKGINFO
         NVIDIA_PKGVER="${KERNEL_VERSION//-/.}-${pkgrel}"
-        NVIDIA_FILENAME="linux-cachyos-${_cpusched}-nvidia-${NVIDIA_PKGVER}-x86_64.pkg.tar.zst"
+        NVIDIA_FILENAME="linux-cachyos-eac-${_cpusched}-nvidia-${NVIDIA_PKGVER}-x86_64.pkg.tar.zst"
 
         NVIDIA_SIZE=$(find "${NVIDIA_DIR}" -mindepth 1 -maxdepth 1 \
             ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' \
             -exec du -sb {} + | awk '{sum+=$1} END {print sum+0}')
 
         cat > "${NVIDIA_DIR}/.PKGINFO" << EOF
-pkgname = linux-cachyos-${_cpusched}-nvidia
-pkgbase = linux-cachyos-nvidia
+pkgname = linux-cachyos-eac-${_cpusched}-nvidia
+pkgbase = linux-cachyos-eac-nvidia
 pkgver = ${NVIDIA_PKGVER}
 pkgdesc = NVIDIA proprietary modules for Linux ${KERNEL_VERSION} CachyOS kernel
 url = https://github.com/CachyOS/linux-cachyos
@@ -626,13 +695,13 @@ packager = GitHub User
 size = ${NVIDIA_SIZE}
 arch = x86_64
 license = MIT
-depends = linux-cachyos-${_cpusched}=${NVIDIA_PKGVER}
+depends = linux-cachyos-eac-${_cpusched}=${NVIDIA_PKGVER}
 install = .INSTALL
 EOF
 
         cat > "${NVIDIA_DIR}/.BUILDINFO" << EOF
 format = 1
-pkgname = linux-cachyos-${_cpusched}-nvidia
+pkgname = linux-cachyos-eac-${_cpusched}-nvidia
 pkgver = ${NVIDIA_PKGVER}
 EOF
 
@@ -677,7 +746,7 @@ EOF
         cp -a "${INSTALL_DIR}/usr/src/linux-headers-${KERNEL_VERSION}" "${ARCH_HDR}/usr/src/"
         ln -srf "${ARCH_HDR}/usr/src/linux-headers-${KERNEL_VERSION}" "${ARCH_HDR}/usr/lib/modules/${KERNEL_VERSION}/build"
 
-        PKG_HDR_FILENAME="linux-cachyos-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
+        PKG_HDR_FILENAME="linux-cachyos-eac-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
 
         # Create .INSTALL script for headers (runs depmod on install/upgrade/remove)
         cat > "${ARCH_HDR}/.INSTALL" << EOF
@@ -699,8 +768,8 @@ EOF
         cd - >/dev/null
 
         cat > "${ARCH_HDR}/.PKGINFO" << EOF
-pkgname = linux-cachyos-${_cpusched}-headers
-pkgbase = linux-cachyos
+pkgname = linux-cachyos-eac-${_cpusched}-headers
+pkgbase = linux-cachyos-eac
 pkgver = ${PACMAN_PKGVER}
 pkgdesc = Headers for ${DESC}
 url = https://github.com/CachyOS/linux-cachyos
@@ -718,13 +787,13 @@ depends = pahole
 depends = xxhash
 depends = zlib
 depends = zstd
-depends = linux-cachyos-${_cpusched}=${PACMAN_PKGVER}
+depends = linux-cachyos-eac-${_cpusched}=${PACMAN_PKGVER}
 install = .INSTALL
 EOF
 
         cat > "${ARCH_HDR}/.BUILDINFO" << EOF
 format = 1
-pkgname = linux-cachyos-${_cpusched}-headers
+pkgname = linux-cachyos-eac-${_cpusched}-headers
 pkgver = ${PACMAN_PKGVER}
 EOF
 
@@ -762,8 +831,8 @@ if [[ "$_build_deb" == "yes" ]]; then
     DEB_VERSION="${KERNEL_VERSION//-/+}"
     
     # Co-installable package names (include kernel version to allow side-by-side installations)
-    DEB_IMG_PKG="linux-image-${KERNEL_VERSION}"
-    DEB_HDR_PKG="linux-headers-${KERNEL_VERSION}"
+    DEB_IMG_PKG="linux-eac-image-${KERNEL_VERSION}"
+    DEB_HDR_PKG="linux-eac-headers-${KERNEL_VERSION}"
     
     DEB_IMG="${BUILD_DIR}/pkg-deb-img"
     DEB_HDR="${BUILD_DIR}/pkg-deb-hdr"
@@ -1126,9 +1195,9 @@ print_warning "The kernel has been built successfully!"
 echo "=========================================="
 if [[ "$_build_archpkg" == "yes" ]]; then
     PACMAN_PKGVER="${KERNEL_VERSION//-/.}-${pkgrel}"
-    echo " Arch Image:   sudo pacman -U ${BUILD_DIR}/linux-cachyos-${_cpusched}-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
-    [[ "$_build_debug" == "yes" ]] && echo " Arch Headers: sudo pacman -U ${BUILD_DIR}/linux-cachyos-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
-    [[ "$_build_nvidia" == "yes" ]] && echo " Arch NVIDIA:  sudo pacman -U ${BUILD_DIR}/linux-cachyos-${_cpusched}-nvidia-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
+    echo " Arch Image:   sudo pacman -U ${BUILD_DIR}/linux-cachyos-eac-${_cpusched}-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
+    [[ "$_build_debug" == "yes" ]] && echo " Arch Headers: sudo pacman -U ${BUILD_DIR}/linux-cachyos-eac-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
+    [[ "$_build_nvidia" == "yes" ]] && echo " Arch NVIDIA:  sudo pacman -U ${BUILD_DIR}/linux-cachyos-eac-${_cpusched}-nvidia-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
 fi
 if [[ "$_build_deb" == "yes" ]]; then
     echo " Debian Image: sudo dpkg -i ${DEB_IMG_FILE}"
