@@ -3,6 +3,7 @@
 # Properly handles modern Ubuntu's merged-usr filesystem structure
 # Outputs split Arch (.pkg.tar.zst) and Debian (.deb) packages for image & headers
 set -eo pipefail
+umask 022   # standard 0644/0755 modes for Arch and Debian packages (Ubuntu defaults to 0002)
 
 # ==============================================================================
 # USER CONFIGURATION - EDIT HERE
@@ -11,7 +12,9 @@ set -eo pipefail
 # --- Package targets ---
 _build_archpkg=${_build_archpkg:-no}    # yes = Arch .pkg.tar.zst + mkinitcpio preset
 _build_deb=${_build_deb:-yes}            # yes = Debian .deb
-_build_debug=${_build_debug:-yes}        # yes = build & package kernel headers
+# Upstream uses _build_debug for a -dbg split (non-stripped vmlinux). This script
+# has no -dbg split yet; headers are always built, so the flag has no effect.
+_build_debug=${_build_debug:-no}
 _build_r8125=${_build_r8125:-yes}        # Realtek r8125 out-of-tree driver
 _build_zfs=${_build_zfs:-no}             # ZFS kernel modules
 
@@ -44,14 +47,26 @@ _propeller_profiles=${_propeller_profiles:-no}
 _r8125_src=${_r8125_src:-v7}             # v7 (flap fix) or oldtag (9.017.01)
 
 # --- NVIDIA / CUDA ---
-_build_nvidia=${_build_nvidia:-yes}      # build proprietary modules from the .run
+_build_nvidia=${_build_nvidia:-no}       # build proprietary modules from the .run
 _blacklist_nouveau=${_blacklist_nouveau:-yes}  # keep nouveau from claiming the GPU
 _nv_userspace=${_nv_userspace:-yes}      # bundle matching user-space into the NVIDIA deb
 _nv_ver=580.196.07                       # driver version (must match the .run)
-_nv_sha256=${_nv_sha256:-}
+_nv_sha256=${_nv_sha256:-}               # optional sha256 pin for the .run
 _cuda_setup=${_cuda_setup:-yes}          # ship nvcc PATH profile + toolkit dependency
 _cuda_ver=${_cuda_ver:-12-9}             # 12.9 is the last toolkit targeting Pascal
+# CUDA meta-package named by the NVIDIA deb (as Recommends or Depends, per
+# _cuda_toolkit_dep). With _cuda_download=yes the script also downloads this
+# meta-package and everything it depends on from NVIDIA's repo.
+#   cuda-minimal-build-12-9 -> compiler, runtime, CCCL, profiler headers (~81 MiB)
+#   cuda-toolkit-12-9       -> adds docs, Nsight and visual tools (~3.7 GiB)
+# Change this together with _cuda_ver.
+_cuda_meta=${_cuda_meta:-cuda-minimal-build-${_cuda_ver}}
 _cuda_toolkit_dep=${_cuda_toolkit_dep:-recommends}  # none | recommends | depends
+# yes = download NVIDIA's verified .debs into BUILD_DIR for manual installation.
+# Nothing is installed automatically and no apt source is added.
+_cuda_download=${_cuda_download:-no}
+# NVIDIA publishes CUDA 12.x only for Ubuntu 24.04; main always uses ubuntu2404.
+_cuda_repo_suite=${_cuda_repo_suite:-ubuntu2404}
 _nv_pkg="NVIDIA-Linux-x86_64-${_nv_ver}"
 
 
@@ -65,29 +80,19 @@ print_step()    { echo -e "\n${GREEN}==>${NC} ${YELLOW}$1${NC}"; }
 
 # Kernel version info
 _major=7.3
-_minor=5
-_tagrel=2
+_minor=8
+_tagrel=1
 pkgver=${_major}.${_minor}
 _stable=${_major}.${_minor}
-pkgrel=2
+pkgrel=1
 _srcver=${_major}.${_minor}-${_tagrel}
 _srcname=cachyos-${_srcver}
 
 # Checksums (Update per release)
-_kernel_b2sum=${_kernel_b2sum:-34499a44a378dd7a330f2fa821ebdef10f477af461e1e40f193a85c188133627c885ddd636693c4ec895c1e22ffe6d0378948ee6c51a6d9a36dca262784f916a}
-_config_b2sum=${_config_b2sum:-c96bc76381a6aa601ae39663dd8c21cd2f4503d6d13ee944770a5b46f70175b9280159c7ff3a2fa3d29ada7fe82cdf95ca6715d3d9489a27b044154db0355789}
-
-# ======================== ACTIVE CONFIGURATION ========================
-_onoff() { [ "$1" = "yes" ] && echo -e "${GREEN}yes${NC}" || echo -e "${YELLOW}$1${NC}"; }
-print_step "Active configuration"
-print_info "Kernel:   ${_srcver}-cachyos-${_cpusched} (pkgrel ${pkgrel})"
-print_info "Packages: Debian=$(_onoff "$_build_deb"), headers=$(_onoff "$_build_debug"), Arch=$(_onoff "$_build_archpkg")"
-print_info "CPU:      ${_cpusched} / ${_preempt} preempt / ${_HZ_ticks}Hz / ${_processor_opt} / LLVM LTO ${_use_llvm_lto}"
-print_info "Extras:   ZFS=$(_onoff "$_build_zfs"), r8125=$(_onoff "$_build_r8125"), NVIDIA=$(_onoff "$_build_nvidia")"
-if [ "$_build_nvidia" = "yes" ]; then
-    print_info "NVIDIA:   userspace=$(_onoff "$_nv_userspace"), nouveau blacklist=$(_onoff "$_blacklist_nouveau"), driver ${_nv_ver}"
-    print_info "CUDA:     ${_cuda_ver} (setup=$(_onoff "$_cuda_setup"), dependency: ${_cuda_toolkit_dep})"
-fi
+_kernel_b2sum=${_kernel_b2sum:-2c4431a2b5033832bb934845977ee8a6355228b41527fd70e0c3dc51453344c639710f28718e503a880b2273d8c82af5976ff20b8aabb3c1a372e3f37de89864}
+_config_b2sum=${_config_b2sum:-e6fc382da6b317f14b0ffe1e22e120ea8c9efa03a95ee58360765629b7b81f89e98f04349134232215ae0ff8aa10c2200a7551a3c3aeb1e5d1fb1e4c5673f0e9}
+# b2sum of misc/dkms-clang.patch from the CachyOS patch repo (LLVM LTO builds).
+_dkms_clang_patch_b2sum=${_dkms_clang_patch_b2sum:-c992567bd7dd8553432be496ffa1c17e2f5ebe9c7edb51945cf977e1b742dd6517c210d8843bb82744ca705efd07f8027cd7dde41b50215ebd707a34aa81462e}
 
 # GPG keys for signature verification
 _validpgpkeys=(
@@ -99,6 +104,84 @@ _patchsource="https://raw.githubusercontent.com/cachyos/kernel-patches/master/${
 BUILD_DIR="${PWD}/linux-cachyos-${_cpusched}-${_stable}-${pkgrel}-${_processor_opt}"
 SRC_DIR="${BUILD_DIR}/src"
 DOWNLOAD_DIR="${BUILD_DIR}/downloads"
+
+# Reproducible metadata: set SOURCE_DATE_EPOCH to pin timestamps; defaults to now.
+export SOURCE_DATE_EPOCH=${SOURCE_DATE_EPOCH:-$(date +%s)}
+
+# Print resolved configuration and exit (e.g. bash pkgbuild.sh --print-config).
+if [ "${1:-}" = "--print-config" ]; then
+    printf '_cachy_config=%s\n'          "$_cachy_config"
+    printf '_cpusched=%s\n'              "$_cpusched"
+    printf '_makenconfig=%s\n'           "$_makenconfig"
+    printf '_makexconfig=%s\n'           "$_makexconfig"
+    printf '_localmodcfg=%s\n'           "$_localmodcfg"
+    printf '_localmodcfg_path=%s\n'      "$_localmodcfg_path"
+    printf '_use_current=%s\n'           "$_use_current"
+    printf '_cc_harder=%s\n'             "$_cc_harder"
+    printf '_default_gov=%s\n'           "$_default_gov"
+    printf '_tcp_bbr3=%s\n'              "$_tcp_bbr3"
+    printf '_HZ_ticks=%s\n'              "$_HZ_ticks"
+    printf '_tickrate=%s\n'              "$_tickrate"
+    printf '_preempt=%s\n'               "$_preempt"
+    printf '_hugepage=%s\n'              "$_hugepage"
+    printf '_processor_opt=%s\n'         "$_processor_opt"
+    printf '_use_llvm_lto=%s\n'          "$_use_llvm_lto"
+    printf '_use_lto_suffix=%s\n'        "$_use_lto_suffix"
+    printf '_use_gcc_suffix=%s\n'        "$_use_gcc_suffix"
+    printf '_use_kcfi=%s\n'              "$_use_kcfi"
+    printf '_build_zfs=%s\n'             "$_build_zfs"
+    printf '_build_debug=%s\n'           "$_build_debug"
+    printf '_autofdo=%s\n'               "$_autofdo"
+    printf '_autofdo_profile_name=%s\n'  "$_autofdo_profile_name"
+    printf '_propeller=%s\n'             "$_propeller"
+    printf '_propeller_profiles=%s\n'    "$_propeller_profiles"
+    printf '_build_r8125=%s\n'           "$_build_r8125"
+    printf '_r8125_src=%s\n'             "$_r8125_src"
+    printf '_build_nvidia=%s\n'          "$_build_nvidia"
+    printf '_nv_userspace=%s\n'          "$_nv_userspace"
+    printf '_blacklist_nouveau=%s\n'     "$_blacklist_nouveau"
+    printf '_cuda_setup=%s\n'            "$_cuda_setup"
+    printf '_cuda_ver=%s\n'              "$_cuda_ver"
+    printf '_cuda_meta=%s\n'             "$_cuda_meta"
+    printf '_cuda_toolkit_dep=%s\n'      "$_cuda_toolkit_dep"
+    printf '_cuda_download=%s\n'         "$_cuda_download"
+    printf '_cuda_repo_suite=%s\n'       "$_cuda_repo_suite"
+    printf '_nv_ver=%s\n'                "$_nv_ver"
+    printf '_nv_pkg=%s\n'                "$_nv_pkg"
+    printf '_nv_sha256=%s\n'             "$_nv_sha256"
+    printf '_build_archpkg=%s\n'         "$_build_archpkg"
+    printf '_build_deb=%s\n'             "$_build_deb"
+    printf '_major=%s\n'                 "$_major"
+    printf '_minor=%s\n'                 "$_minor"
+    printf '_tagrel=%s\n'                "$_tagrel"
+    printf 'pkgver=%s\n'                 "$pkgver"
+    printf '_stable=%s\n'                "$_stable"
+    printf 'pkgrel=%s\n'                 "$pkgrel"
+    printf '_srcver=%s\n'                "$_srcver"
+    printf '_srcname=%s\n'               "$_srcname"
+    printf '_kernel_b2sum=%s\n'          "$_kernel_b2sum"
+    printf '_config_b2sum=%s\n'          "$_config_b2sum"
+    printf '_dkms_clang_patch_b2sum=%s\n' "$_dkms_clang_patch_b2sum"
+    printf '_validpgpkeys=%s\n'          "${_validpgpkeys[*]}"
+    printf '_patchsource=%s\n'           "$_patchsource"
+    printf 'BUILD_DIR=%s\n'              "$BUILD_DIR"
+    printf 'SRC_DIR=%s\n'                "$SRC_DIR"
+    printf 'DOWNLOAD_DIR=%s\n'           "$DOWNLOAD_DIR"
+    printf 'SOURCE_DATE_EPOCH=%s\n'      "$SOURCE_DATE_EPOCH"
+    exit 0
+fi
+
+# ======================== ACTIVE CONFIGURATION ========================
+_onoff() { [ "$1" = "yes" ] && echo -e "${GREEN}yes${NC}" || echo -e "${YELLOW}$1${NC}"; }
+print_step "Active configuration"
+print_info "Kernel:   ${_srcver}-cachyos-${_cpusched} (pkgrel ${pkgrel})"
+print_info "Packages: Debian=$(_onoff "$_build_deb"), headers=$(_onoff yes), Arch=$(_onoff "$_build_archpkg")"
+print_info "CPU:      ${_cpusched} / ${_preempt} preempt / ${_HZ_ticks}Hz / ${_processor_opt} / LLVM LTO ${_use_llvm_lto}"
+print_info "Extras:   ZFS=$(_onoff "$_build_zfs"), r8125=$(_onoff "$_build_r8125"), NVIDIA=$(_onoff "$_build_nvidia")"
+if [ "$_build_nvidia" = "yes" ]; then
+    print_info "NVIDIA:   userspace=$(_onoff "$_nv_userspace"), nouveau blacklist=$(_onoff "$_blacklist_nouveau"), driver ${_nv_ver}"
+    print_info "CUDA:     ${_cuda_ver} (meta: ${_cuda_meta}, setup=$(_onoff "$_cuda_setup"), dependency: ${_cuda_toolkit_dep}, download=$(_onoff "$_cuda_download"))"
+fi
 
 # Prevent sourcing
 SCRIPT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]:-${0}}")" && pwd -P)"
@@ -158,6 +241,102 @@ if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
     [[ ! $REPLY =~ ^[Yy]$ ]] && exit 1
 fi
 
+# CUDA 12.9 is the last toolkit for Pascal, and NVIDIA publishes 12.x only for
+# Ubuntu 24.04. With _cuda_download=yes, fetch the exact .debs from NVIDIA's
+# ubuntu2404 repo and verify the index signature and each file's SHA256. Nothing is
+# installed and no apt source is added: the verified .debs stay in
+# ${DOWNLOAD_DIR}/cuda-<ver> and the install command is printed. Their
+# dependencies resolve from Noble's own repositories.
+fetch_cuda_packages() {
+    if [ "$_build_nvidia" != "yes" ] || [ "$_cuda_setup" != "yes" ] || [ "$_cuda_download" != "yes" ]; then
+        return 0
+    fi
+    local pkg="$_cuda_meta"
+    local ver="${_cuda_ver/-/.}"
+    local cdir="${DOWNLOAD_DIR}/cuda-${ver}"
+    [ -f "${cdir}/.complete" ] && return 0
+    if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+        return 0
+    fi
+    if [ -x "/usr/local/cuda-${ver}/bin/nvcc" ]; then
+        return 0
+    fi
+    command -v python3 >/dev/null 2>&1 || print_error "python3 is required to resolve the CUDA package set"
+    local repo="https://developer.download.nvidia.com/compute/cuda/repos/${_cuda_repo_suite}/x86_64"
+    mkdir -p "$cdir"
+    print_info "Fetching NVIDIA's CUDA ${ver} repo index..."
+    wget -q -O "${cdir}/Packages.gz" "${repo}/Packages.gz" || print_error "Could not fetch ${repo}/Packages.gz"
+    wget -q -O "${cdir}/InRelease" "${repo}/InRelease" || print_error "Could not fetch ${repo}/InRelease"
+    gzip -dc "${cdir}/Packages.gz" > "${cdir}/Packages"
+    # Verify the index with the keyring shipped by this repo. The keyring package
+    # name carries its version, so take the current filename from the index.
+    local kdir="${cdir}/keyring"
+    mkdir -p "$kdir"
+    local kfile
+    kfile="$(awk -v RS='' '$1=="Package:" && $2=="cuda-keyring" {for(i=1;i<=NF;i++) if($i=="Filename:") print $(i+1)}' "${cdir}/Packages" | tail -n 1)"
+    [ -n "$kfile" ] || print_error "cuda-keyring not found in NVIDIA's index"
+    wget -q -O "${kdir}/cuda-keyring.deb" "${repo}/${kfile#./}" || print_error "Could not fetch ${kfile}"
+    dpkg-deb -x "${kdir}/cuda-keyring.deb" "${kdir}/root" || print_error "Could not extract cuda-keyring"
+    local keyring="${kdir}/root/usr/share/keyrings/cuda-archive-keyring.gpg"
+    if command -v gpgv >/dev/null 2>&1; then
+        gpgv --keyring "$keyring" "${cdir}/InRelease" >/dev/null 2>&1 || print_error "CUDA repo InRelease signature verification failed"
+    else
+        print_warning "gpgv is unavailable; CUDA repo signature not verified"
+    fi
+    python3 -I - "${cdir}/Packages" "$pkg" > "${cdir}/filelist.txt" <<'PY'
+import re, sys
+path, root = sys.argv[1], sys.argv[2]
+pkgs = {}
+for para in open(path, encoding="utf-8", errors="replace").read().split("\n\n"):
+    f = {}
+    for line in para.splitlines():
+        if not line or line[0] in " \t" or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        f[k.strip()] = v.strip()
+    if f.get("Package"):
+        pkgs.setdefault(f["Package"], []).append(f)
+def dep_name(clause):
+    c = clause.split("|")[0].split(":")[0].strip()
+    m = re.match(r"([A-Za-z0-9.+_-]+)", c)
+    return m.group(1) if m else None
+seen, stack = set(), [root]
+while stack:
+    name = stack.pop()
+    if name in seen or name not in pkgs:
+        continue
+    seen.add(name)
+    st = pkgs[name][-1]
+    fn = st.get("Filename", "").lstrip("./")
+    print(fn, st.get("SHA256", ""))
+    for clause in st.get("Depends", "").split(","):
+        d = dep_name(clause)
+        if d in pkgs:
+            stack.append(d)
+PY
+    [ -s "${cdir}/filelist.txt" ] || print_error "Could not resolve ${pkg} from NVIDIA's index"
+    print_info "Downloading $(wc -l < "${cdir}/filelist.txt") CUDA packages..."
+    local fname sha out
+    while read -r fname sha; do
+        [ -n "$fname" ] || continue
+        out="${cdir}/$(basename "$fname")"
+        if [ ! -f "$out" ]; then
+            wget -q -O "$out" "${repo}/${fname}" || print_error "Failed to download ${fname}"
+        fi
+        if [ -n "$sha" ]; then
+            if ! printf '%s  %s\n' "$sha" "$out" | sha256sum -c --quiet -; then
+                rm -f "$out"
+                print_error "SHA256 mismatch for ${fname}"
+            fi
+        fi
+    done < "${cdir}/filelist.txt"
+    touch "${cdir}/.complete"
+    print_success "CUDA ${ver} packages verified in ${cdir}"
+    print_info "Install all build packages with: sudo ${BUILD_DIR}/install-debs.sh (generated at the end of the build)"
+}
+
+fetch_cuda_packages
+
 # Robust fakeroot restart
 if [[ $EUID -ne 0 && -z "$FAKEROOTKEY" ]]; then
     print_warning "Script not running under fakeroot."
@@ -201,7 +380,7 @@ print_info "Verifying kernel signature..."
 gpg --batch --verify "${DOWNLOAD_DIR}/${_srcname}.tar.gz.asc" "${DOWNLOAD_DIR}/${_srcname}.tar.gz" || print_error "Kernel signature verification failed!"
 
 if [ ! -f "${DOWNLOAD_DIR}/config" ]; then
-    wget -O "${DOWNLOAD_DIR}/config" "https://raw.githubusercontent.com/CachyOS/linux-cachyos/6c4d2ba46a5ed60c88c7d49c77b0fd1c500c2df5/linux-cachyos/config"
+    wget -O "${DOWNLOAD_DIR}/config" "https://raw.githubusercontent.com/CachyOS/linux-cachyos/d16eb41f38a434414c4c8e9bfdc5a1c3d7c81ed5/linux-cachyos/config"
 fi
 [[ "$(b2sum "${DOWNLOAD_DIR}/config" | cut -d' ' -f1)" == "$_config_b2sum" ]] || print_error "Config b2sum mismatch"
 
@@ -213,7 +392,10 @@ case "$_cpusched" in
 esac
 [[ "$_cpusched" == "rt" || "$_cpusched" == "rt-bore" ]] && wget -q -N -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/0001-rt-i915.patch"
 [[ "$_use_llvm_lto" != "none" ]] && [ ! -f "${DOWNLOAD_DIR}/dkms-clang.patch" ] && wget -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/dkms-clang.patch"
-[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin fb48c76e17d3e0092fbba430a9eec1960e1b9961 --depth=1 && git -C "${SRC_DIR}/zfs" checkout fb48c76e17d3e0092fbba430a9eec1960e1b9961
+if [[ "$_use_llvm_lto" != "none" ]]; then
+    [[ "$(b2sum "${DOWNLOAD_DIR}/dkms-clang.patch" | cut -d' ' -f1)" == "$_dkms_clang_patch_b2sum" ]] || print_error "dkms-clang.patch b2sum mismatch"
+fi
+[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin ee9e4c47d2e1693b5c74ddceda8b528be3870b73 --depth=1 && git -C "${SRC_DIR}/zfs" checkout ee9e4c47d2e1693b5c74ddceda8b528be3870b73
 if [ "$_build_r8125" = "yes" ] && [ ! -d "${SRC_DIR}/r8125" ]; then
     if [ "$_r8125_src" = "oldtag" ]; then
         # Pin to 9.017.01 — last known-good before 9.018.00 link-flap regression
@@ -252,6 +434,9 @@ if [ "$_build_nvidia" = "yes" ]; then
     _nv_hashed=$(sha256sum "${DOWNLOAD_DIR}/${_nv_pkg}.run" | cut -d' ' -f1)
     _nv_expected=$(awk '{print $1}' "${DOWNLOAD_DIR}/${_nv_pkg}.run.sha256sum")
     [[ "${_nv_hashed}" == "${_nv_expected}" ]] || print_error "NVIDIA sha256sum mismatch"
+    if [ -n "$_nv_sha256" ] && [ "${_nv_hashed}" != "$_nv_sha256" ]; then
+        print_error "NVIDIA .run does not match _nv_sha256"
+    fi
 fi
 
 print_step "Step 6: Applying Patches"
@@ -409,7 +594,8 @@ fi
 mkdir -p "${MODULES_BASE_DIR}/${KERNEL_VERSION}"
 
 cd "${SRC_DIR}/${_srcname}"
-install -Dm644 "$(make -s image_name)" "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}"
+KERNEL_IMAGE="$(make -s image_name)"
+install -Dm644 "${KERNEL_IMAGE}" "${INSTALL_DIR}/boot/vmlinuz-${KERNEL_VERSION}"
 install -Dm644 System.map "${INSTALL_DIR}/boot/System.map-${KERNEL_VERSION}"
 install -Dm644 .config "${INSTALL_DIR}/boot/config-${KERNEL_VERSION}"
 
@@ -418,6 +604,16 @@ if [ "$USR_MERGED" = true ]; then
 else
     make INSTALL_MOD_PATH="${INSTALL_DIR}" INSTALL_MOD_STRIP=1 modules_install
 fi
+
+# Arch kernels also ship modulesdir/vmlinuz (arms the 90-mkinitcpio-install hook
+# and systemd hibernation) and a pkgbase marker (mkinitcpio names presets after it).
+install -Dm644 "${KERNEL_IMAGE}" "${MODULES_BASE_DIR}/${KERNEL_VERSION}/vmlinuz"
+printf '%s\n' "linux-cachyos-${_cpusched}" > "${MODULES_BASE_DIR}/${KERNEL_VERSION}/pkgbase"
+
+# The image must not own the build/source symlinks: kbuild leaves an absolute
+# host path there, and the headers package owns the relative one. Stripping them
+# here mirrors the Debian branch and avoids a split-package file conflict.
+rm -f "${MODULES_BASE_DIR}/${KERNEL_VERSION}/build" "${MODULES_BASE_DIR}/${KERNEL_VERSION}/source"
 
 sign_modules() {
     local moduledir="$1"
@@ -454,7 +650,6 @@ if [ "$_build_nvidia" = "yes" ]; then
     nvidia_DIR="${MODULES_BASE_DIR}/${KERNEL_VERSION}/kernel/extra"
     mkdir -p "${nvidia_DIR}"
     find "${DOWNLOAD_DIR}/${_nv_pkg}/kernel" -name "*.ko" -exec cp {} "${nvidia_DIR}/" \;
-    install -Dm644 "${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE" "${INSTALL_DIR}/usr/share/licenses/linux-cachyos-nvidia/LICENSE" 2>/dev/null || true
     sign_modules "${nvidia_DIR}"
 fi
 
@@ -470,40 +665,135 @@ else
 fi
 [ ! -f "${MODULES_BASE_DIR}/${KERNEL_VERSION}/modules.builtin" ] && cp "${SRC_DIR}/${_srcname}/modules.builtin" "${MODULES_BASE_DIR}/${KERNEL_VERSION}/" 2>/dev/null || true
 
-# Headers staging
-if [ "$_build_debug" = "yes" ]; then
-    print_info "Installing kernel headers..."
-    HEADERS_DIR="${INSTALL_DIR}/usr/src/linux-headers-${KERNEL_VERSION}"
-    mkdir -p "${HEADERS_DIR}/include" "${HEADERS_DIR}/arch"
-    cp -r "${SRC_DIR}/${_srcname}/include/config" "${HEADERS_DIR}/include"
-    cp -r "${SRC_DIR}/${_srcname}/include/generated" "${HEADERS_DIR}/include"
-    cp -r "${SRC_DIR}/${_srcname}/scripts" "${HEADERS_DIR}/"
-    cp -r "${SRC_DIR}/${_srcname}/arch/x86" "${HEADERS_DIR}/arch/"
-    cp -r "${SRC_DIR}/${_srcname}/tools" "${HEADERS_DIR}/"
-    cp "${SRC_DIR}/${_srcname}/vmlinux" "${HEADERS_DIR}/"
-    cp "${SRC_DIR}/${_srcname}/Module.symvers" "${HEADERS_DIR}/"
-    cp "${SRC_DIR}/${_srcname}/.config" "${HEADERS_DIR}/"
-    cp "${SRC_DIR}/${_srcname}/Makefile" "${HEADERS_DIR}/"
-    echo "${KERNEL_VERSION}" > "${HEADERS_DIR}/version"
+# Headers staging (always built; upstream ships the headers split unconditionally)
+print_info "Installing kernel headers..."
+HEADERS_DIR="${INSTALL_DIR}/usr/src/linux-headers-${KERNEL_VERSION}"
+mkdir -p "${HEADERS_DIR}/include" "${HEADERS_DIR}/arch"
+cp -r "${SRC_DIR}/${_srcname}/include/config" "${HEADERS_DIR}/include"
+cp -r "${SRC_DIR}/${_srcname}/include/generated" "${HEADERS_DIR}/include"
+cp -r "${SRC_DIR}/${_srcname}/scripts" "${HEADERS_DIR}/"
+cp -r "${SRC_DIR}/${_srcname}/arch/x86" "${HEADERS_DIR}/arch/"
+cp -r "${SRC_DIR}/${_srcname}/tools" "${HEADERS_DIR}/"
+cp "${SRC_DIR}/${_srcname}/vmlinux" "${HEADERS_DIR}/"
+cp "${SRC_DIR}/${_srcname}/Module.symvers" "${HEADERS_DIR}/"
+cp "${SRC_DIR}/${_srcname}/.config" "${HEADERS_DIR}/"
+cp "${SRC_DIR}/${_srcname}/Makefile" "${HEADERS_DIR}/"
+echo "${KERNEL_VERSION}" > "${HEADERS_DIR}/version"
 
-    # Remove dangling symlinks that reference source-tree paths (scripts/dtc, tools, etc.)
-    # These are not needed for out-of-tree module building from installed headers
-    find "${HEADERS_DIR}" -xtype l -delete 2>/dev/null || true
-fi
+# Remove dangling symlinks that reference source-tree paths (scripts/dtc, tools, etc.)
+# These are not needed for out-of-tree module building from installed headers
+find "${HEADERS_DIR}" -xtype l -delete 2>/dev/null || true
 
 fix_permissions() {
     local root="${INSTALL_DIR}"
     print_info "=== Fixing permissions for ${root} ==="
     find "${root}" -type d -exec chmod 0755 {} + 2>/dev/null || true
-    find "${root}" -type f -exec chmod 0644 {} + 2>/dev/null || true
-    find "${root}" -perm -g=w -exec chmod g-w {} + 2>/dev/null || true
+    find "${root}" -type f -perm /111 -exec chmod 0755 {} + 2>/dev/null || true
+    find "${root}" -type f ! -perm /111 -exec chmod 0644 {} + 2>/dev/null || true
 }
 fix_permissions
+
+# Semantic validation of an Arch .pkg.tar.zst. Replaces the old presence-only
+# greps (which passed corrupt/empty packages as SUCCESS). $1=package path,
+# $2=staging dir (size comparison), $3=label.
+validate_arch_pkg() {
+    local pkg="$1" stage="$2" label="$3"
+    local tmp m pkgsize installed_size path digest actual line
+    tmp="$(mktemp -d)" || { print_error "$label validation failed: cannot create temp dir"; return 1; }
+
+    # --- member inventory: metadata members present, .PKGINFO first.
+    # .INSTALL is required only when the package ships an install scriptlet
+    # (the headers split intentionally has none).
+    members="$(bsdtar -tf "$pkg" 2>/dev/null)" || { print_error "$label validation failed: cannot list archive members"; rm -rf "$tmp"; return 1; }
+    local required_meta=".PKGINFO .MTREE .BUILDINFO"
+    [ -e "$stage/.INSTALL" ] && required_meta="$required_meta .INSTALL"
+    for m in $required_meta; do
+        printf '%s\n' "$members" | grep -qx "$m" || { print_error "$label validation failed: missing member $m"; rm -rf "$tmp"; return 1; }
+    done
+    [ "$(printf '%s\n' "$members" | head -n 1)" = ".PKGINFO" ] || { print_error "$label validation failed: .PKGINFO is not the first member"; rm -rf "$tmp"; return 1; }
+    # B1 regression guard: libalpm skips members with a leading "./", so payload
+    # must be archived with bare names.
+    printf '%s\n' "$members" | grep -q '^\./' && { print_error "$label validation failed: payload member carries leading './'"; rm -rf "$tmp"; return 1; }
+
+    # --- extract everything to temp (avoids pipes under pipefail) ---
+    bsdtar -xf "$pkg" -C "$tmp" 2>/dev/null || { print_error "$label validation failed: cannot extract archive"; rm -rf "$tmp"; return 1; }
+
+    # --- .INSTALL must run depmod when the package ships one ---
+    if [ -e "$stage/.INSTALL" ]; then
+        grep -q 'depmod' "$tmp/.INSTALL" 2>/dev/null || { print_error "$label validation failed: .INSTALL has no depmod"; rm -rf "$tmp"; return 1; }
+    fi
+
+    # --- .BUILDINFO: format=2, pkgname, pkgarch, builddate ---
+    grep -qx 'format = 2' "$tmp/.BUILDINFO" 2>/dev/null || { print_error "$label validation failed: .BUILDINFO format != 2"; rm -rf "$tmp"; return 1; }
+    grep -qE '^pkgname = ' "$tmp/.BUILDINFO" 2>/dev/null || { print_error "$label validation failed: .BUILDINFO missing pkgname"; rm -rf "$tmp"; return 1; }
+    grep -qE '^pkgarch = ' "$tmp/.BUILDINFO" 2>/dev/null || { print_error "$label validation failed: .BUILDINFO missing pkgarch"; rm -rf "$tmp"; return 1; }
+    grep -qE '^builddate = ' "$tmp/.BUILDINFO" 2>/dev/null || { print_error "$label validation failed: .BUILDINFO missing builddate"; rm -rf "$tmp"; return 1; }
+
+    # --- .PKGINFO size matches installed bytes ---
+    pkgsize="$(grep -E '^size = ' "$tmp/.PKGINFO" 2>/dev/null | head -n 1 | cut -d= -f2 | tr -d ' ')"
+    installed_size="$(find "$stage" -mindepth 1 -maxdepth 1 ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' -exec du -sb {} + 2>/dev/null | awk '{sum+=$1} END{print sum+0}')"
+    [ -n "$pkgsize" ] && [ "$pkgsize" = "$installed_size" ] || { print_error "$label validation failed: .PKGINFO size ($pkgsize) != installed ($installed_size)"; rm -rf "$tmp"; return 1; }
+
+    # --- .MTREE entry set must match archive data members (bare names) ---
+    bsdtar -xOf "$pkg" .MTREE > "$tmp/.mtree.gz" 2>/dev/null || { print_error "$label validation failed: cannot extract .MTREE"; rm -rf "$tmp"; return 1; }
+    gzip -dc "$tmp/.mtree.gz" > "$tmp/.mtree" 2>/dev/null || { print_error "$label validation failed: cannot decompress .MTREE"; rm -rf "$tmp"; return 1; }
+    local archive_data mtree_data
+    archive_data="$(bsdtar -tf "$pkg" 2>/dev/null | grep -vE '^\.(PKGINFO|MTREE|BUILDINFO|INSTALL)$' | sed -E 's#^\./##; s#/$##' | sort)"
+    mtree_data="$(grep -vE '^(#|/set )' "$tmp/.mtree" | awk '{sub(/^\.\//,"",$1); print $1}' | sort)"
+    [ "$archive_data" = "$mtree_data" ] || { print_error "$label validation failed: .MTREE entry set does not match archive payload"; rm -rf "$tmp"; return 1; }
+
+    # --- .MTREE sha256digest values must match extracted file bytes ---
+    while IFS= read -r line; do
+        [ -z "$line" ] && continue
+        case "$line" in
+            *sha256digest=*)
+                path="$(printf '%s' "$line" | sed -E 's#^\.\/##; s# .*##')"
+                digest="$(printf '%s' "$line" | sed -E 's/.*sha256digest=([^ ]+).*/\1/')"
+                [ -n "$path" ] && [ -n "$digest" ] || continue
+                actual="$(sha256sum "$tmp/$path" 2>/dev/null | awk '{print $1}')"
+                [ "$actual" = "$digest" ] || { print_error "$label validation failed: .MTREE sha256 mismatch for $path"; rm -rf "$tmp"; return 1; }
+                ;;
+        esac
+    done < "$tmp/.mtree"
+
+    rm -rf "$tmp"
+    return 0
+}
 
 # ======================== PACKAGING ========================
 print_step "Step 10: Packaging"
 
-## nvidia helper functions ## 
+## nvidia helper functions ##
+# Install the NVIDIA driver license text at the given path. The custom license must
+# ship with the NVIDIA packages, and the text exists in exactly two places: the
+# distro's installed driver package, or the driver runfile this script downloads.
+# nvidia-580xx-utils installs under the legacy nvidia-utils license dir (see the
+# nvidia-580xx-utils PKGBUILD), and Ubuntu's nvidia-driver-<major> ships LICENSE.gz.
+install_nvidia_license() {
+    local dest="$1" lic="" tmp=""
+    if [ -f /usr/share/licenses/nvidia-utils/LICENSE ]; then
+        lic=/usr/share/licenses/nvidia-utils/LICENSE
+    elif [ -f /usr/share/licenses/nvidia-580xx-utils/LICENSE ]; then
+        lic=/usr/share/licenses/nvidia-580xx-utils/LICENSE
+    elif [ -f "/usr/share/doc/nvidia-driver-${_nv_ver%%.*}/LICENSE.gz" ]; then
+        tmp="$(mktemp)"
+        if gzip -dc "/usr/share/doc/nvidia-driver-${_nv_ver%%.*}/LICENSE.gz" > "$tmp" && [ -s "$tmp" ]; then
+            lic="$tmp"
+        else
+            rm -f "$tmp"
+            tmp=""
+        fi
+    fi
+    if [ -z "$lic" ] && [ -f "${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE" ]; then
+        lic="${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE"
+    fi
+    if [ -z "$lic" ]; then
+        print_error "NVIDIA license not found: install nvidia-driver-${_nv_ver%%.*} or nvidia-580xx-utils, or keep ${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE"
+    fi
+    install -Dm644 "$lic" "$dest"
+    if [ -n "$tmp" ]; then rm -f "$tmp"; fi
+}
+
 # nouveau binds NVIDIA GPUs before the proprietary module can probe them, so
 # keep it from loading. Ships only in the NVIDIA packages, never the base image.
 install_nouveau_blacklist() {
@@ -511,6 +801,8 @@ install_nouveau_blacklist() {
     mkdir -p "${pkgroot}/etc/modprobe.d"
     cat > "${pkgroot}/etc/modprobe.d/blacklist-cachyos-nouveau.conf" <<'EOF'
 blacklist nouveau
+blacklist nova_core
+blacklist nova_drm
 blacklist lbm-nouveau
 options nouveau modeset=0
 alias nouveau off
@@ -643,6 +935,7 @@ DESC="Linux ${KERNEL_VERSION} CachyOS kernel [${_cpusched^^} sched] [${_preempt}
 # --- ARCH PACKAGING ---
 if [[ "$_build_archpkg" == "yes" ]]; then
     print_info "Building Arch packages..."
+    ARCH_PRESET="linux-cachyos-${_cpusched}"
     ARCH_IMG="${BUILD_DIR}/pkg-arch-img"
     ARCH_HDR="${BUILD_DIR}/pkg-arch-hdr"
     rm -rf "${ARCH_IMG}" "${ARCH_HDR}"
@@ -664,9 +957,9 @@ if [[ "$_build_archpkg" == "yes" ]]; then
     find "${ARCH_IMG}/usr/lib/modules/${KERNEL_VERSION}/kernel/extra" -type f -name 'nvidia*.ko.zst' -delete 2>/dev/null || true
     cp -a "${INSTALL_DIR}/etc" "${ARCH_IMG}/" 2>/dev/null || true
 
-    # mkinitcpio preset
+    # mkinitcpio preset (named after pkgbase; mkinitcpio's libalpm scripts key on it)
     mkdir -p "${ARCH_IMG}/etc/mkinitcpio.d"
-    cat > "${ARCH_IMG}/etc/mkinitcpio.d/kernel-${KERNEL_VERSION}.preset" << EOF
+    cat > "${ARCH_IMG}/etc/mkinitcpio.d/${ARCH_PRESET}.preset" << EOF
 ALL_kver="/boot/vmlinuz-${KERNEL_VERSION}"
 PRESETS=('default' 'fallback')
 default_image="/boot/initramfs-${KERNEL_VERSION}.img"
@@ -678,9 +971,15 @@ EOF
     cat > "${ARCH_IMG}/.INSTALL" << EOF
 post_install() {
     depmod ${KERNEL_VERSION}
+    if command -v mkinitcpio >/dev/null 2>&1; then
+        mkinitcpio -P || true
+    fi
 }
 post_upgrade() {
     depmod ${KERNEL_VERSION}
+    if command -v mkinitcpio >/dev/null 2>&1; then
+        mkinitcpio -P || true
+    fi
 }
 post_remove() {
     depmod ${KERNEL_VERSION}
@@ -688,7 +987,7 @@ post_remove() {
 EOF
 
     # Arch pkgver: hyphens become dots, pkgrel appended after final hyphen
-    PACMAN_PKGVER="${KERNEL_VERSION//-/.}-${pkgrel}"
+    PACMAN_PKGVER="${pkgver}-${pkgrel}"
     PKG_IMG_FILENAME="linux-cachyos-${_cpusched}-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
 
     # Calculate size for .PKGINFO (installed size only, excluding metadata files)
@@ -699,47 +998,62 @@ EOF
     # Strict Arch PKGINFO format
     cat > "${ARCH_IMG}/.PKGINFO" << EOF
 pkgname = linux-cachyos-${_cpusched}
-pkgbase = linux-cachyos
+pkgbase = linux-cachyos-${_cpusched}
 pkgver = ${PACMAN_PKGVER}
 pkgdesc = ${DESC}
 url = https://github.com/CachyOS/linux-cachyos
-builddate = $(date +%s)
-packager = GitHub User
+builddate = ${SOURCE_DATE_EPOCH}
+packager = Build-CachyOS-Kernel-On-Ubuntu
 size = ${PKG_SIZE}
 arch = x86_64
 license = GPL-2.0-only
-depends = coreutils
-depends = kmod
-install = .INSTALL
+backup = etc/mkinitcpio.d/${ARCH_PRESET}.preset
+depend = coreutils
+depend = initramfs
+depend = kmod
+provides = VIRTUALBOX-GUEST-MODULES WIREGUARD-MODULE KSMBD-MODULE V4L2LOOPBACK-MODULE NTSYNC-MODULE VHBA-MODULE ADIOS-MODULE
+optdepend = linux-cachyos-${_cpusched}-headers: headers and scripts for building modules
+optdepend = wireless-regdb: to set the correct wireless channels of your country
+optdepend = linux-firmware: firmware images needed for some devices
+optdepend = modprobed-db: Keeps track of EVERY kernel module that has ever been probed - useful for those of us who make localmodconfig
+optdepend = scx-scheds: to use sched-ext schedulers
+xdata = pkgtype=pkg
 EOF
 
     cat > "${ARCH_IMG}/.BUILDINFO" << EOF
-format = 1
+format = 2
 pkgname = linux-cachyos-${_cpusched}
+pkgbase = linux-cachyos-${_cpusched}
 pkgver = ${PACMAN_PKGVER}
+pkgarch = x86_64
+packager = Build-CachyOS-Kernel-On-Ubuntu
+builddate = ${SOURCE_DATE_EPOCH}
 EOF
 
-    # Correct .MTREE Generation (exclude all metadata files)
+    # Normalize mtimes, then generate .MTREE (gzip -n omits the timestamp)
     cd "${ARCH_IMG}"
-    find . -mindepth 1 -maxdepth 1 ! -name '.MTREE' ! -name '.PKGINFO' ! -name '.BUILDINFO' ! -name '.INSTALL' -print0 | \
-        bsdtar -czf .MTREE --format=mtree --options='!gname,!uname' --null -T -
+    find . -mindepth 1 -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+    find . -mindepth 1 ! -name '.MTREE' ! -name '.PKGINFO' ! -name '.BUILDINFO' ! -name '.INSTALL' -print0 | \
+        bsdtar -cf - --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' --null -T - | gzip -n > .MTREE
+    touch -h -d "@${SOURCE_DATE_EPOCH}" .MTREE
     cd - >/dev/null
 
     # Enforce Archive Ordering using piped zstd (bsdtar --zstd not supported on Ubuntu)
     # Order: .PKGINFO, .MTREE, .BUILDINFO, .INSTALL, then directories/files
     # Root ownership is handled by fakeroot wrapper
     cd "${ARCH_IMG}"
-    bsdtar -cf - \
-        .PKGINFO .MTREE .BUILDINFO .INSTALL \
-        $(find . -mindepth 1 -maxdepth 1 -type d | sort) \
-        $(find . -mindepth 1 -maxdepth 1 -type f ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' | sort) | \
-        zstd -19 -T0 -o "${BUILD_DIR}/${PKG_IMG_FILENAME}"
+    # NUL-safe, bare member names (no leading "./"): libalpm skips "./"-prefixed
+    # payload members and installs zero files, so the four metadata members are
+    # emitted first, then every top-level dir/file reported without "./".
+    {
+        printf '%s\0' .PKGINFO .MTREE .BUILDINFO .INSTALL
+        find . -mindepth 1 -maxdepth 1 -type d -printf '%P\0' | sort -z
+        find . -mindepth 1 -maxdepth 1 -type f ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' -printf '%P\0' | sort -z
+    } | bsdtar --null -T - -cf - | zstd -19 -T0 -f -o "${BUILD_DIR}/${PKG_IMG_FILENAME}"
     cd - >/dev/null
 
     # Final Validation Step
-    if ! bsdtar -tf "${BUILD_DIR}/${PKG_IMG_FILENAME}" | head -n 1 | grep -q "^\.PKGINFO$"; then
-        print_error "Arch package validation failed: .PKGINFO is not the first file in the archive."
-    fi
+    validate_arch_pkg "${BUILD_DIR}/${PKG_IMG_FILENAME}" "${ARCH_IMG}" "Arch image"
     print_success "Arch image: ${BUILD_DIR}/${PKG_IMG_FILENAME}"
 
     # NVIDIA separate split package
@@ -748,29 +1062,22 @@ EOF
         NVIDIA_DIR="${BUILD_DIR}/pkg-arch-nvidia"
         rm -rf "${NVIDIA_DIR}"
         mkdir -p "${NVIDIA_DIR}/usr/lib/modules/${KERNEL_VERSION}/kernel/extra"
-        mkdir -p "${NVIDIA_DIR}/usr/share/licenses/linux-cachyos-nvidia"
         # Keep nouveau from grabbing the GPU before the proprietary nvidia module probes it.
         if [ "$_blacklist_nouveau" = "yes" ]; then
             print_info "Shipping nouveau blacklist in NVIDIA package"
             install_nouveau_blacklist "${NVIDIA_DIR}"
         fi
-        if [ "$_cuda_setup" = "yes" ]; then
-            print_info "Adding CUDA ${_cuda_ver} environment profile"
-            install_cuda_profile "${NVIDIA_DIR}"
-        fi
+        # No CUDA PATH profile in the Arch package: Arch ships CUDA under /opt/cuda,
+        # so /usr/local/cuda would be wrong. The deb gets the profile instead.
 
         # Copy NVIDIA .ko.zst modules (already compressed in staging)
         find "${MODULES_BASE_DIR}/${KERNEL_VERSION}/kernel/extra" -name "nvidia*.ko.zst" -exec cp {} "${NVIDIA_DIR}/usr/lib/modules/${KERNEL_VERSION}/kernel/extra/" \;
 
-        # Copy NVIDIA LICENSE
-        if [ -f "${INSTALL_DIR}/usr/share/licenses/linux-cachyos-nvidia/LICENSE" ]; then
-            cp "${INSTALL_DIR}/usr/share/licenses/linux-cachyos-nvidia/LICENSE" "${NVIDIA_DIR}/usr/share/licenses/linux-cachyos-nvidia/"
-        elif [ -f "${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE" ]; then
-            cp "${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE" "${NVIDIA_DIR}/usr/share/licenses/linux-cachyos-nvidia/"
-        fi
+        # NVIDIA LICENSE: custom license text ships in the package's license dir
+        install_nvidia_license "${NVIDIA_DIR}/usr/share/licenses/linux-cachyos-${_cpusched}-nvidia/LICENSE"
 
         # .PKGINFO
-        NVIDIA_PKGVER="${KERNEL_VERSION//-/.}-${pkgrel}"
+        NVIDIA_PKGVER="${pkgver}-${pkgrel}"
         NVIDIA_FILENAME="linux-cachyos-${_cpusched}-nvidia-${NVIDIA_PKGVER}-x86_64.pkg.tar.zst"
 
         NVIDIA_SIZE=$(find "${NVIDIA_DIR}" -mindepth 1 -maxdepth 1 \
@@ -779,39 +1086,48 @@ EOF
 
         cat > "${NVIDIA_DIR}/.PKGINFO" << EOF
 pkgname = linux-cachyos-${_cpusched}-nvidia
-pkgbase = linux-cachyos-nvidia
+pkgbase = linux-cachyos-${_cpusched}
 pkgver = ${NVIDIA_PKGVER}
 pkgdesc = NVIDIA proprietary modules for Linux ${KERNEL_VERSION} CachyOS kernel
 url = https://github.com/CachyOS/linux-cachyos
-builddate = $(date +%s)
-packager = GitHub User
+builddate = ${SOURCE_DATE_EPOCH}
+packager = Build-CachyOS-Kernel-On-Ubuntu
 size = ${NVIDIA_SIZE}
 arch = x86_64
-license = MIT
-depends = linux-cachyos-${_cpusched}=${NVIDIA_PKGVER}
-install = .INSTALL
+license = custom
+depend = linux-cachyos-${_cpusched}=${NVIDIA_PKGVER}
+depend = nvidia-580xx-utils=${_nv_ver}
+depend = libglvnd
+provides = NVIDIA-MODULE
+conflicts = linux-cachyos-${_cpusched}-nvidia-open
+xdata = pkgtype=pkg
 EOF
 
         cat > "${NVIDIA_DIR}/.BUILDINFO" << EOF
-format = 1
+format = 2
 pkgname = linux-cachyos-${_cpusched}-nvidia
+pkgbase = linux-cachyos-${_cpusched}
 pkgver = ${NVIDIA_PKGVER}
+pkgarch = x86_64
+packager = Build-CachyOS-Kernel-On-Ubuntu
+builddate = ${SOURCE_DATE_EPOCH}
 EOF
 
         # .INSTALL script
         # The early-boot initramfs must be rebuilt with the nouveau blacklist in place,
         # otherwise udev can load nouveau first and nvidia cannot claim the GPU.
+        # The image package owns the preset; a standalone NVIDIA install must not fail.
         cat > "${NVIDIA_DIR}/.INSTALL" << EOF
 post_install() {
     depmod ${KERNEL_VERSION}
-    if command -v mkinitcpio >/dev/null 2>&1; then
-        mkinitcpio -p kernel-${KERNEL_VERSION} || true
+    if command -v mkinitcpio >/dev/null 2>&1 && [ -f "/etc/mkinitcpio.d/${ARCH_PRESET}.preset" ]; then
+        mkinitcpio -p ${ARCH_PRESET} || true
     fi
 }
 post_upgrade() {
     depmod ${KERNEL_VERSION}
-    if command -v mkinitcpio >/dev/null 2>&1; then
-        mkinitcpio -p kernel-${KERNEL_VERSION} || true
+    if command -v mkinitcpio >/dev/null 2>&1 && [ -f "/etc/mkinitcpio.d/${ARCH_PRESET}.preset" ]; then
+        mkinitcpio -p ${ARCH_PRESET} || true
     fi
 }
 post_remove() {
@@ -819,108 +1135,98 @@ post_remove() {
 }
 EOF
 
-        # .MTREE
+        # Normalize mtimes, then generate .MTREE (gzip -n omits the timestamp)
         cd "${NVIDIA_DIR}"
-        find . -mindepth 1 -maxdepth 1 ! -name '.MTREE' ! -name '.PKGINFO' ! -name '.BUILDINFO' ! -name '.INSTALL' -print0 | \
-            bsdtar -czf .MTREE --format=mtree --options='!gname,!uname' --null -T -
+        find . -mindepth 1 -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+        find . -mindepth 1 ! -name '.MTREE' ! -name '.PKGINFO' ! -name '.BUILDINFO' ! -name '.INSTALL' -print0 | \
+            bsdtar -cf - --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' --null -T - | gzip -n > .MTREE
+        touch -h -d "@${SOURCE_DATE_EPOCH}" .MTREE
         cd - >/dev/null
 
         # Build package using tar | zstd pipeline
         cd "${NVIDIA_DIR}"
-        bsdtar -cf - \
-            .PKGINFO .MTREE .BUILDINFO .INSTALL \
-            $(find . -mindepth 1 -maxdepth 1 -type d | sort) \
-            $(find . -mindepth 1 -maxdepth 1 -type f ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' | sort) | \
-            zstd -19 -T0 -o "${BUILD_DIR}/${NVIDIA_FILENAME}"
+        {
+            printf '%s\0' .PKGINFO .MTREE .BUILDINFO .INSTALL
+            find . -mindepth 1 -maxdepth 1 -type d -printf '%P\0' | sort -z
+            find . -mindepth 1 -maxdepth 1 -type f ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' -printf '%P\0' | sort -z
+        } | bsdtar --null -T - -cf - | zstd -19 -T0 -f -o "${BUILD_DIR}/${NVIDIA_FILENAME}"
         cd - >/dev/null
 
         # Validation
-        if ! bsdtar -tf "${BUILD_DIR}/${NVIDIA_FILENAME}" | head -n 1 | grep -q "^\.PKGINFO$"; then
-            print_error "NVIDIA Arch package validation failed"
-        fi
+        validate_arch_pkg "${BUILD_DIR}/${NVIDIA_FILENAME}" "${NVIDIA_DIR}" "Arch NVIDIA package"
         print_success "Arch NVIDIA package: ${BUILD_DIR}/${NVIDIA_FILENAME}"
     fi
 
-    # Headers tree
-    if [ "$_build_debug" = "yes" ]; then
-        mkdir -p "${ARCH_HDR}/usr/src" "${ARCH_HDR}/usr/lib/modules/${KERNEL_VERSION}"
-        cp -a "${INSTALL_DIR}/usr/src/linux-headers-${KERNEL_VERSION}" "${ARCH_HDR}/usr/src/"
-        ln -srf "${ARCH_HDR}/usr/src/linux-headers-${KERNEL_VERSION}" "${ARCH_HDR}/usr/lib/modules/${KERNEL_VERSION}/build"
+    # Headers tree (always built; upstream ships the headers split unconditionally)
+    mkdir -p "${ARCH_HDR}/usr/src" "${ARCH_HDR}/usr/lib/modules/${KERNEL_VERSION}"
+    cp -a "${INSTALL_DIR}/usr/src/linux-headers-${KERNEL_VERSION}" "${ARCH_HDR}/usr/src/"
+    ln -srf "${ARCH_HDR}/usr/src/linux-headers-${KERNEL_VERSION}" "${ARCH_HDR}/usr/lib/modules/${KERNEL_VERSION}/build"
 
-        PKG_HDR_FILENAME="linux-cachyos-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
+    PKG_HDR_FILENAME="linux-cachyos-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
 
-        # Create .INSTALL script for headers (runs depmod on install/upgrade/remove)
-        cat > "${ARCH_HDR}/.INSTALL" << EOF
-post_install() {
-    depmod ${KERNEL_VERSION}
-}
-post_upgrade() {
-    depmod ${KERNEL_VERSION}
-}
-post_remove() {
-    depmod ${KERNEL_VERSION}
-}
-EOF
+    # Calculate size for headers .PKGINFO (exclude metadata files)
+    cd "${ARCH_HDR}"
+    HDR_PKG_SIZE=$(find . -mindepth 1 -maxdepth 1 ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' -print0 | \
+        xargs -0 du -sb 2>/dev/null | awk '{sum+=$1} END {print sum+0}')
+    cd - >/dev/null
 
-        # Calculate size for headers .PKGINFO (exclude metadata files)
-        cd "${ARCH_HDR}"
-        HDR_PKG_SIZE=$(find . -mindepth 1 -maxdepth 1 ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' -print0 | \
-            xargs -0 du -sb 2>/dev/null | awk '{sum+=$1} END {print sum+0}')
-        cd - >/dev/null
-
-        cat > "${ARCH_HDR}/.PKGINFO" << EOF
+    cat > "${ARCH_HDR}/.PKGINFO" << EOF
 pkgname = linux-cachyos-${_cpusched}-headers
-pkgbase = linux-cachyos
+pkgbase = linux-cachyos-${_cpusched}
 pkgver = ${PACMAN_PKGVER}
 pkgdesc = Headers for ${DESC}
 url = https://github.com/CachyOS/linux-cachyos
-builddate = $(date +%s)
-packager = GitHub User
+builddate = ${SOURCE_DATE_EPOCH}
+packager = Build-CachyOS-Kernel-On-Ubuntu
 size = ${HDR_PKG_SIZE}
 arch = x86_64
 license = GPL-2.0-only
-depends = binutils
-depends = glibc
-depends = libelf
-depends = libgcc
-depends = openssl
-depends = pahole
-depends = xxhash
-depends = zlib
-depends = zstd
-depends = linux-cachyos-${_cpusched}=${PACMAN_PKGVER}
-install = .INSTALL
+depend = binutils
+depend = glibc
+depend = libelf
+depend = libgcc
+depend = openssl
+depend = pahole
+depend = xxhash
+depend = zlib
+depend = zstd
+depend = linux-cachyos-${_cpusched}=${PACMAN_PKGVER}
+provides = LINUX-HEADERS
+xdata = pkgtype=pkg
 EOF
 
-        cat > "${ARCH_HDR}/.BUILDINFO" << EOF
-format = 1
+    cat > "${ARCH_HDR}/.BUILDINFO" << EOF
+format = 2
 pkgname = linux-cachyos-${_cpusched}-headers
+pkgbase = linux-cachyos-${_cpusched}
 pkgver = ${PACMAN_PKGVER}
+pkgarch = x86_64
+packager = Build-CachyOS-Kernel-On-Ubuntu
+builddate = ${SOURCE_DATE_EPOCH}
 EOF
 
-        # Correct .MTREE Generation for headers (exclude ALL metadata files)
-        cd "${ARCH_HDR}"
-        find . -mindepth 1 -maxdepth 1 ! -name '.MTREE' ! -name '.PKGINFO' ! -name '.BUILDINFO' ! -name '.INSTALL' -print0 | \
-            bsdtar -czf .MTREE --format=mtree --options='!gname,!uname' --null -T -
-        cd - >/dev/null
+    # Normalize mtimes, then generate .MTREE (gzip -n omits the timestamp)
+    cd "${ARCH_HDR}"
+    find . -mindepth 1 -exec touch -h -d "@${SOURCE_DATE_EPOCH}" {} +
+    find . -mindepth 1 ! -name '.MTREE' ! -name '.PKGINFO' ! -name '.BUILDINFO' -print0 | \
+        bsdtar -cf - --format=mtree --options='!all,use-set,type,uid,gid,mode,time,size,md5,sha256,link' --null -T - | gzip -n > .MTREE
+    touch -h -d "@${SOURCE_DATE_EPOCH}" .MTREE
+    cd - >/dev/null
 
-        # Create package using tar | zstd pipeline (replaces unsupported bsdtar --zstd flags)
-        # Order: .PKGINFO first, then .MTREE, .BUILDINFO, .INSTALL, then directories/files
-        # Root ownership is handled by fakeroot wrapper
-        cd "${ARCH_HDR}"
-        tar -cf - \
-            .PKGINFO .MTREE .BUILDINFO .INSTALL \
-            $(find . -mindepth 1 -maxdepth 1 -type d | sort) \
-            $(find . -mindepth 1 -maxdepth 1 -type f ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' ! -name '.INSTALL' | sort) | \
-            zstd -19 -T0 -o "${BUILD_DIR}/${PKG_HDR_FILENAME}"
-        cd - >/dev/null
+    # Create package using tar | zstd pipeline (replaces unsupported bsdtar --zstd flags)
+    # Order: .PKGINFO first, then .MTREE, .BUILDINFO, then directories/files
+    # Root ownership is handled by fakeroot wrapper
+    cd "${ARCH_HDR}"
+    {
+        printf '%s\0' .PKGINFO .MTREE .BUILDINFO
+        find . -mindepth 1 -maxdepth 1 -type d -printf '%P\0' | sort -z
+        find . -mindepth 1 -maxdepth 1 -type f ! -name '.PKGINFO' ! -name '.MTREE' ! -name '.BUILDINFO' -printf '%P\0' | sort -z
+    } | tar --null -T - -cf - | zstd -19 -T0 -f -o "${BUILD_DIR}/${PKG_HDR_FILENAME}"
+    cd - >/dev/null
 
-        # Final Validation Step for headers
-        if ! bsdtar -tf "${BUILD_DIR}/${PKG_HDR_FILENAME}" | head -n 1 | grep -q "^\.PKGINFO$"; then
-            print_error "Arch headers package validation failed: .PKGINFO is not the first file in the archive."
-        fi
-        print_success "Arch headers: ${BUILD_DIR}/${PKG_HDR_FILENAME}"
-    fi
+    # Final Validation Step for headers
+    validate_arch_pkg "${BUILD_DIR}/${PKG_HDR_FILENAME}" "${ARCH_HDR}" "Arch headers package"
+    print_success "Arch headers: ${BUILD_DIR}/${PKG_HDR_FILENAME}"
 fi
 
 # --- DEBIAN PACKAGING ---
@@ -1124,7 +1430,7 @@ EOF
         DEB_NV="${BUILD_DIR}/pkg-deb-nvidia"
         rm -rf "${DEB_NV}"
         mkdir -p "${DEB_NV}/DEBIAN" "${DEB_NV}/usr/lib/modules/${KERNEL_VERSION}/kernel/extra"
-        mkdir -p "${DEB_NV}/usr/share/doc/linux-cachyos-nvidia"
+        mkdir -p "${DEB_NV}/usr/share/doc/${DEB_NV_PKG}"
         
         # Keep nouveau from grabbing the GPU before the proprietary nvidia module probes it.
         if [ "$_blacklist_nouveau" = "yes" ]; then
@@ -1138,10 +1444,8 @@ EOF
         # Copy MODULE.symvers
         cp "${SRC_DIR}/${_srcname}/Module.symvers" "${DEB_NV}/usr/lib/modules/${KERNEL_VERSION}/" 2>/dev/null || true
 
-        # Copy NVIDIA LICENSE
-        if [ -f "${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE" ]; then
-            cp "${DOWNLOAD_DIR}/${_nv_pkg}/LICENSE" "${DEB_NV}/usr/share/doc/linux-cachyos-nvidia/copyright"
-        fi
+        # Debian copyright must live in the binary package's own doc directory
+        install_nvidia_license "${DEB_NV}/usr/share/doc/${DEB_NV_PKG}/copyright"
         # Bundle the matching user-space so a single install gives working CUDA.
         if [ "$_nv_userspace" = "yes" ]; then
             print_info "Bundling NVIDIA ${_nv_ver} user-space into the NVIDIA package"
@@ -1152,13 +1456,31 @@ EOF
             install_cuda_profile "${DEB_NV}"
         fi
 
-        # Build the control fields that depend on the CUDA toggle
-        NV_DEPENDS="Depends: ${DEB_IMG_PKG} (= ${DEB_VERSION}), libc6 (>= 2.34), libgcc-s1, libssl3t64, libtirpc3t64, adduser, ocl-icd-libopencl1"
-        NV_RECOMMENDS=""
+        # Control fields depend on whether the matching user-space is bundled
+        NV_DEPENDS="Depends: ${DEB_IMG_PKG} (= ${DEB_VERSION})"
+        NV_RECOMMENDS_LIST=""
+        NV_EXTRA=""
+        NV_DESC="NVIDIA proprietary kernel modules for ${DESC}"
+        NV_DESC_LONG=" Contains the NVIDIA kernel modules (nvidia, nvidia-modeset, nvidia-drm, nvidia-uvm)
+ built for the ${KERNEL_VERSION} CachyOS kernel."
+        if [ "$_nv_userspace" = "yes" ]; then
+            NV_DEPENDS="${NV_DEPENDS}, libc6 (>= 2.34), libgcc-s1, libssl3t64, libtirpc3t64, adduser, ocl-icd-libopencl1"
+            NV_EXTRA="Provides: libcuda.so.1, libnvidia-ml.so.1, libnvidia-cfg1, libnvidia-gpucomp, nvidia-opencl-icd, opencl-icd, nvidia-modprobe, nvidia-persistenced
+Conflicts: nvidia-driver, nvidia-driver-580, nvidia-driver-580-open, nvidia-dkms, nvidia-dkms-580, nvidia-dkms-580-open, nvidia-utils-580, nvidia-compute-utils-580, libnvidia-extra-580, libnvidia-compute-580, libnvidia-gl-580, libnvidia-cfg1-580, libnvidia-gpucomp-580, libnvidia-decode-580, libnvidia-encode-580, libnvidia-fbc1-580, nvidia-modprobe, nvidia-persistenced, nvidia-firmware-580, nvidia-kernel-common-580, libnvidia-common-580, xserver-xorg-video-nvidia-580
+Replaces: nvidia-modprobe, nvidia-persistenced, nvidia-utils-580, nvidia-compute-utils-580, libnvidia-extra-580, libnvidia-compute-580, libnvidia-gl-580, libnvidia-cfg1-580, libnvidia-decode-580, libnvidia-encode-580, libnvidia-fbc1-580, nvidia-kernel-common-580, libnvidia-common-580, xserver-xorg-video-nvidia-580"
+            NV_DESC="NVIDIA proprietary kernel modules and user-space for ${DESC}"
+            NV_DESC_LONG=" Contains the NVIDIA kernel modules (nvidia, nvidia-modeset, nvidia-drm, nvidia-uvm)
+ built for the ${KERNEL_VERSION} CachyOS kernel, plus the matching ${_nv_ver}
+ user-space (libcuda, NVML, nvidia-smi, nvidia-modprobe, firmware) so CUDA works
+ after installing this package."
+        else
+            # Modules-only package needs the distro's user-space for X/Wayland.
+            NV_RECOMMENDS_LIST="nvidia-driver"
+        fi
         if [ "$_cuda_setup" = "yes" ]; then
             case "$_cuda_toolkit_dep" in
-                depends)    NV_DEPENDS="${NV_DEPENDS}, cuda-toolkit-${_cuda_ver}" ;;
-                recommends) NV_RECOMMENDS="Recommends: cuda-toolkit-${_cuda_ver}" ;;
+                depends)    NV_DEPENDS="${NV_DEPENDS}, ${_cuda_meta}" ;;
+                recommends) NV_RECOMMENDS_LIST="${NV_RECOMMENDS_LIST:+${NV_RECOMMENDS_LIST}, }${_cuda_meta}" ;;
             esac
         fi
 
@@ -1173,16 +1495,11 @@ Maintainer: GitHub User <github@example.com>
 Architecture: amd64
 ${NV_DEPENDS}
 EOF
-        [ -n "$NV_RECOMMENDS" ] && printf '%s\n' "$NV_RECOMMENDS"
+        [ -n "$NV_RECOMMENDS_LIST" ] && printf 'Recommends: %s\n' "$NV_RECOMMENDS_LIST"
+        [ -n "$NV_EXTRA" ] && printf '%s\n' "$NV_EXTRA"
         cat << EOF
-Provides: libcuda.so.1, libnvidia-ml.so.1, libnvidia-cfg1, libnvidia-gpucomp, nvidia-opencl-icd, opencl-icd, nvidia-modprobe, nvidia-persistenced
-Conflicts: nvidia-driver, nvidia-driver-580, nvidia-dkms, nvidia-dkms-580, nvidia-utils-580, nvidia-compute-utils-580, libnvidia-extra-580, libnvidia-compute-580, libnvidia-gl-580, libnvidia-cfg1-580, libnvidia-gpucomp-580, libnvidia-decode-580, libnvidia-encode-580, libnvidia-fbc1-580, nvidia-modprobe, nvidia-persistenced, nvidia-firmware-580, xserver-xorg-video-nvidia-580
-Replaces: nvidia-modprobe, nvidia-persistenced
-Description: NVIDIA proprietary kernel modules and user-space for ${DESC}
- Contains the NVIDIA kernel modules (nvidia, nvidia-modeset, nvidia-drm, nvidia-uvm)
- built for the ${KERNEL_VERSION} CachyOS kernel, plus the matching ${_nv_ver}
- user-space (libcuda, NVML, nvidia-smi, nvidia-modprobe, firmware) so CUDA works
- after installing this package.
+Description: ${NV_DESC}
+${NV_DESC_LONG}
 EOF
         } > "${DEB_NV}/DEBIAN/control"
 
@@ -1250,9 +1567,8 @@ EOF
         print_success "Debian NVIDIA package: ${DEB_NV_FILE}"
     fi
 
-    # --- HEADERS PACKAGE ---
-    if [ "$_build_debug" = "yes" ]; then
-        mkdir -p "${DEB_HDR}/DEBIAN" "${DEB_HDR}/usr/src"
+    # --- HEADERS PACKAGE (always built) ---
+    mkdir -p "${DEB_HDR}/DEBIAN" "${DEB_HDR}/usr/src"
         
         # Determine correct module path for headers symlink
         if [ "$USR_MERGED" = true ]; then
@@ -1334,35 +1650,82 @@ EOF
         DEB_HDR_FILE="${BUILD_DIR}/${DEB_HDR_PKG}_${DEB_VERSION}_amd64.deb"
         dpkg-deb --root-owner-group -b "${DEB_HDR}" "${DEB_HDR_FILE}"
         print_success "Debian headers: ${DEB_HDR_FILE}"
-    fi
 fi
 
 # ======================== SUMMARY ========================
 print_step "Step 11: Verification & Summary"
 print_warning "The kernel has been built successfully!"
-echo "=========================================="
-if [ "$_build_nvidia" = "yes" ]; then
-    print_warning "NVIDIA builds require BOTH packages: install the image package first, then the NVIDIA package."
-    print_info "The NVIDIA package owns the nvidia*.ko modules, the nouveau blacklist and the matching user-space; the image stays generic."
-    [ "$_nv_userspace" = "yes" ] && print_info "After installing it, verify with: nvidia-smi"
-    if [ "$_cuda_setup" = "yes" ]; then
-        print_info "CUDA ${_cuda_ver}: profile script shipped in the NVIDIA deb puts nvcc on PATH."
-        print_warning "Use cuda-toolkit-${_cuda_ver} from NVIDIA's repo - NOT Ubuntu's nvidia-cuda-toolkit (old, conflicts)."
-        echo "sudo apt install cuda-toolkit-${_cuda_ver}"
-    fi
+
+# One-command installer for everything this build produced (including fetched CUDA debs).
+INSTALLER=""
+if [[ "$_build_deb" == "yes" ]]; then
+    INSTALLER="${BUILD_DIR}/install-debs.sh"
+    cat > "$INSTALLER" << 'INSTALLER_EOF'
+#!/bin/bash
+# Install the packages built by pkgbuild.sh, stage by stage.
+set -euo pipefail
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run as root: sudo $0" >&2
+    exit 1
 fi
+DIR="$(cd "$(dirname "$0")" && pwd)"
+cd "$DIR"
+
+install_stage() {
+    local label="$1"; shift
+    local files=() f
+    for f in "$@"; do
+        if [ -f "$f" ]; then files+=("$f"); fi
+    done
+    [ "${#files[@]}" -gt 0 ] || return 0
+    printf '\n==> %s\n' "$label"
+    printf '    %s\n' "${files[@]}"
+    apt-get install -y --no-install-recommends "${files[@]}"
+}
+
+install_stage "Kernel image"   "$DIR"/linux-image-*_*.deb
+install_stage "Kernel headers" "$DIR"/linux-headers-*_*.deb
+install_stage "NVIDIA modules" "$DIR"/linux-modules-nvidia-*_*.deb
+install_stage "CUDA toolkit"   "$DIR"/downloads/cuda-*/*.deb
+
+printf '\nAll packages installed.\n'
+INSTALLER_EOF
+    chmod 755 "$INSTALLER"
+fi
+
+echo "=========================================="
 if [[ "$_build_archpkg" == "yes" ]]; then
-    PACMAN_PKGVER="${KERNEL_VERSION//-/.}-${pkgrel}"
+    PACMAN_PKGVER="${pkgver}-${pkgrel}"
     echo " Arch Image:   sudo pacman -U ${BUILD_DIR}/linux-cachyos-${_cpusched}-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
-    [[ "$_build_debug" == "yes" ]] && echo " Arch Headers: sudo pacman -U ${BUILD_DIR}/linux-cachyos-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
+    echo " Arch Headers: sudo pacman -U ${BUILD_DIR}/linux-cachyos-${_cpusched}-headers-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
     [[ "$_build_nvidia" == "yes" ]] && echo " Arch NVIDIA:  sudo pacman -U ${BUILD_DIR}/linux-cachyos-${_cpusched}-nvidia-${PACMAN_PKGVER}-x86_64.pkg.tar.zst"
 fi
 if [[ "$_build_deb" == "yes" ]]; then
-    echo " Debian Image: sudo dpkg -i ${DEB_IMG_FILE}"
-    [[ "$_build_debug" == "yes" ]] && echo " Debian Hdrs:  sudo dpkg -i ${DEB_HDR_FILE}"
-    [[ "$_build_nvidia" == "yes" ]] && echo " Debian NVIDIA: sudo dpkg -i ${BUILD_DIR}/linux-modules-nvidia-${KERNEL_VERSION}_${DEB_VERSION}_amd64.deb"
+    echo " Debian all:   sudo ${INSTALLER}"
 fi
 echo "=========================================="
+if [ "$_build_nvidia" = "yes" ]; then
+    print_warning "NVIDIA builds need BOTH packages: install the image package first, then the NVIDIA package."
+    print_info "The NVIDIA package owns the nvidia*.ko modules, the nouveau blacklist and the matching user-space; the image stays generic."
+    [ "$_nv_userspace" = "yes" ] && print_info "After installing it, verify with: nvidia-smi"
+    if [ "$_cuda_setup" = "yes" ]; then
+        if dpkg-query -W -f='${Status}' "$_cuda_meta" 2>/dev/null | grep -q 'install ok installed'; then
+            print_info "CUDA ${_cuda_ver/-/.}: toolkit installed; /etc/profile.d/cachyos-cuda.sh puts nvcc on PATH."
+        elif [ -f "${DOWNLOAD_DIR}/cuda-${_cuda_ver/-/.}/.complete" ]; then
+            print_info "CUDA ${_cuda_ver/-/.}: verified packages in ${DOWNLOAD_DIR}/cuda-${_cuda_ver/-/.}"
+            [ -n "$INSTALLER" ] && print_info "Install all build packages with: sudo ${INSTALLER}"
+        else
+            print_info "CUDA ${_cuda_ver/-/.}: profile ships with the NVIDIA deb; the packages were not downloaded."
+            read -p "Download ${_cuda_meta} now? (y/N): " -n 1 -r
+            echo
+            if [[ $REPLY =~ ^[Yy]$ ]]; then
+                _cuda_download=yes
+                fetch_cuda_packages
+            fi
+        fi
+        print_warning "Pascal needs CUDA 12.9 - do NOT install Ubuntu's nvidia-cuda-toolkit."
+    fi
+fi
 if [ "$USR_MERGED" = true ]; then
     print_success "Your system uses usr-merged filesystem layout"
     print_info "Modules will be installed to /usr/lib/modules/ (accessed via /lib/modules symlink)"
@@ -1371,19 +1734,18 @@ else
     print_info "Modules will be installed to /lib/modules/"
 fi
 echo
-print_info "Post-install steps:"
-echo "sudo depmod -a ${KERNEL_VERSION}"
-echo "sudo update-initramfs -c -k ${KERNEL_VERSION}"
-echo "sudo update-grub"
+print_info "The Debian package postinst runs depmod, update-initramfs and update-grub automatically."
+if [[ "$_build_deb" == "yes" ]]; then
+    print_info "Manual fallback if you install the .debs directly with dpkg -i:"
+    echo "sudo depmod -a ${KERNEL_VERSION}"
+    echo "sudo update-initramfs -u -k ${KERNEL_VERSION}"
+fi
 if [[ "$_build_nvidia" = "yes" && "$_blacklist_nouveau" = "yes" ]]; then
     echo
-    print_info "The NVIDIA packages (not the generic image) ship /etc/modprobe.d/blacklist-cachyos-nouveau.conf"
-    print_info "and regenerate the initramfs on install so nouveau cannot claim the GPU first."
+    print_info "The NVIDIA packages ship /etc/modprobe.d/blacklist-cachyos-nouveau.conf and"
+    print_info "regenerate the initramfs on install so nouveau cannot claim the GPU first."
     print_info "To fix the currently running kernel without a rebuild:"
-    cat <<'EOF'
-printf 'blacklist nouveau\noptions nouveau modeset=0\ninstall nouveau /bin/false\n' | sudo tee /etc/modprobe.d/blacklist-cachyos-nouveau.conf
-sudo update-initramfs -u -k $(uname -r) && sudo reboot
-EOF
+    echo "sudo update-initramfs -u -k \$(uname -r) && sudo reboot"
 fi
 echo
 print_info "Build directory preserved at: ${BUILD_DIR}"

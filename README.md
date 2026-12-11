@@ -27,7 +27,7 @@ A straightforward build script that compiles a customized Linux kernel with Cach
     ```
 3.  **Wait for the build to finish** (this takes time, grab a coffee ☕)
 4.  **Install the output you need:**
-    *   **Ubuntu/Debian:** `sudo dpkg -i linux-image-cachyos-*.deb`
+    *   **Ubuntu/Debian:** `sudo <build-dir>/install-debs.sh` — installs the image, headers, NVIDIA modules and any fetched CUDA packages stage by stage. The final summary prints the exact path.
     *   **Arch:** `sudo pacman -U linux-cachyos-*.pkg.tar.zst`
 5.  **Reboot into the new kernel**
 
@@ -35,7 +35,7 @@ A straightforward build script that compiles a customized Linux kernel with Cach
 
 ## 📦 What This Script Does
 *   **Dual output in one run:** Creates both `.deb` and `.pkg.tar.zst` packages automatically.
-*   **Split packages:** Kernel image and headers are packaged separately. Enable headers with `_build_debug=yes`.
+*   **Split packages:** Kernel image and headers are always packaged separately, as upstream does. `_build_debug` is reserved for a future `-dbg` split and currently has no effect.
 *   **Environment overrides:** Change any setting without editing the script. Example: `_cpusched=rt ./pkgbuild.sh`.
 *   **Usr-merge aware:** Works correctly on modern Ubuntu (`/lib → /usr/lib`) and traditional filesystem layouts.
 *   **Source verification:** Checks `b2sum` hashes for the kernel tarball and base config, and verifies the kernel tarball's GPG signature, before building. (Patches and the r8125 driver source are not verified — see below.)
@@ -51,14 +51,23 @@ All options use an underscore prefix and can be passed at runtime:
 |:---|:---|:---|
 | `_cpusched` | `bore` | Scheduler: `bore`, `bmq`, `hardened`, `cachyos`, `eevdf`, `rt`, `rt-bore` |
 | `_use_llvm_lto` | `full` | Link-time optimization: `none`, `thin`, `full`, `thin-dist` |
-| `_build_archpkg` | `yes` | Build Arch `.pkg.tar.zst` + mkinitcpio preset |
+| `_build_archpkg` | `no` | Build Arch `.pkg.tar.zst` + mkinitcpio preset |
 | `_build_deb` | `yes` | Build Debian/Ubuntu `.deb` package |
-| `_build_debug` | `no` | Build & package kernel headers |
+| `_build_debug` | `no` | Reserved for a future `-dbg` split; headers are always built and this flag has no effect |
 | `_build_r8125` | `yes` | Include r8125 driver. Marks the `.deb` as conflicting with the `r8169-dkms` package, but does **not** blacklist the in-tree `r8169` kernel module — see "Integrity & Security Notes" below |
 | `_build_nvidia` | `no` | Build NVIDIA proprietary 580.x kernel modules (Maxwell/Pascal GPUs). Incompatible with RT schedulers (`rt`, `rt-bore`). Uses sha256sum verification against NVIDIA's official checksum file. |
-| `_HZ_ticks` | `500` | Timer frequency (100–1000) |
+| `_HZ_ticks` | `250` | Timer frequency (100–1000) |
 | `_preempt` | `full` | Preemption model: `full`, `lazy`, `voluntary`, `none` |
 | `_hugepage` | `always` | Transparent hugepages: `always`, `madvise` |
+
+### NVIDIA and CUDA options
+
+With `_build_nvidia=yes`, the Debian NVIDIA package bundles the matching 580.x user-space and ships a CUDA profile. CUDA options:
+
+*   `_cuda_setup=yes` (default): ship `/etc/profile.d/cachyos-cuda.sh` and declare the toolchain dependency.
+*   `_cuda_meta` (default `cuda-minimal-build-12-9`): meta-package declared by the NVIDIA deb and fetched by `_cuda_download`. The minimal build has nvcc, runtime, CCCL and profiler headers (~81 MiB); `cuda-toolkit-12-9` adds docs, Nsight and visual tools (~3.7 GiB).
+*   `_cuda_toolkit_dep=recommends` (default) | `depends` | `none`: how the NVIDIA deb declares the toolchain.
+*   `_cuda_download=yes`: download NVIDIA's verified `.debs` from the ubuntu2404 index into the build directory. Nothing is installed and no apt source is added; `install-debs.sh` installs them in a final stage. If the build finishes without this option, the summary offers to download them then.
 
 📖 The complete list of options and inline explanations lives at the top of [`pkgbuild.sh`](pkgbuild.sh).
 
@@ -75,8 +84,8 @@ All options use an underscore prefix and can be passed at runtime:
 
 ##  Integrity & Security Notes
 *   ✅ **Kernel source is verified two ways:** the tarball is checked against a hardcoded `b2sum` hash, and its GPG signature is verified against the CachyOS maintainer keys before anything is extracted. The base `.config` is checked against a hardcoded `b2sum` hash.
-*   ⚠️ **Patches are downloaded but not verified:** the scheduler, hardened, and RT patches are pulled over HTTPS from the CachyOS `kernel-patches` repo with no checksum or signature check before being applied.
-*   ⚠️ **r8125 driver source is unpinned and unverified:** with `_build_r8125=yes` (the default), the driver is cloned fresh from a third-party fork (`aravance/r8125`) with no commit pin, checksum, or signature check — unlike ZFS, which is cloned at a specific pinned commit. You're trusting that fork's current `HEAD` at build time.
+*   ⚠️ **Most patches are downloaded but not verified:** the scheduler and RT patches are pulled over HTTPS from the CachyOS `kernel-patches` repo with no checksum or signature check before being applied. The `dkms-clang.patch` used for LLVM LTO builds is checked against a b2sum.
+*   ⚠️ **r8125 driver source is unpinned by default:** with `_build_r8125=yes` (the default), the driver is cloned from the project's fork (`Autisticestradioluser/r8125`), either the moving `rtl8125bp-fix-v7-aldps-eee-rpm` branch or, with `_r8125_src=oldtag`, a pinned commit — unlike ZFS, which is always cloned at a fixed commit. You're trusting that branch's current `HEAD` at build time.
 *   ⚠️ **r8169 is not blacklisted:** enabling r8125 only adds a `Conflicts: r8169-dkms` entry to the `.deb` control file. It does **not** blacklist the in-tree `r8169` kernel module (via `/etc/modprobe.d/` or similar), and the Arch package gets no equivalent handling at all. If your NIC is supported by both drivers, you may need to blacklist `r8169` yourself to avoid both trying to bind to the same device.
 *   ✅ **Conditional module signing:** external modules (ZFS/r8125) are signed automatically if `CONFIG_MODULE_SIG=y` is enabled in the kernel config.
 *   ⚠️ **Package checksums not included:** generated `.deb` and `.pkg.tar.zst` files are not digitally signed or checksummed by the script. Verify them manually if security is critical.
