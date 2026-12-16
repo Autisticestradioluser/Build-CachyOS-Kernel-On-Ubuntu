@@ -45,7 +45,22 @@ _build_r8125=${_build_r8125:-yes}
 # last known-good version before the 9.018.00 regression
 _r8125_src=${_r8125_src:-v7}
 _build_nvidia=${_build_nvidia:-no}
-_nv_ver=580.196.07
+_nv_ver=580.196.11
+_cuda_setup=${_cuda_setup:-yes}          # ship nvcc PATH profile + toolkit dependency
+_cuda_ver=${_cuda_ver:-12-9}             # 12.9 is the last toolkit targeting Pascal
+# CUDA meta-package named by the NVIDIA deb (as Recommends or Depends, per
+# _cuda_toolkit_dep). With _cuda_download=yes the script also downloads this
+# meta-package and everything it depends on from NVIDIA's repo.
+#   cuda-minimal-build-12-9 -> compiler, runtime, CCCL, profiler headers (~81 MiB)
+#   cuda-toolkit-12-9       -> adds docs, Nsight and visual tools (~3.7 GiB)
+# Change this together with _cuda_ver.
+_cuda_meta=${_cuda_meta:-cuda-minimal-build-${_cuda_ver}}
+_cuda_toolkit_dep=${_cuda_toolkit_dep:-recommends}  # none | recommends | depends
+# yes = download NVIDIA's verified .debs into BUILD_DIR for manual installation.
+# Nothing is installed automatically and no apt source is added.
+_cuda_download=${_cuda_download:-no}
+# NVIDIA publishes CUDA 12.x only for Ubuntu 24.04; main always uses ubuntu2404.
+_cuda_repo_suite=${_cuda_repo_suite:-ubuntu2404}
 _nv_pkg="NVIDIA-Linux-x86_64-${_nv_ver}"
 _nv_sha256=${_nv_sha256:-}
 
@@ -54,8 +69,8 @@ _build_archpkg=${_build_archpkg:-yes}    # yes = build Arch .pkg.tar.zst + mkini
 _build_deb=${_build_deb:-yes}            # yes = build Debian .deb
 
 # Kernel version info
-_major=7.2
-_minor=11
+_major=7.3
+_minor=9
 _tagrel=1
 pkgver=${_major}.${_minor}
 _stable=${_major}.${_minor}
@@ -64,13 +79,16 @@ _srcver=${_major}.${_minor}-${_tagrel}
 _srcname=cachyos-${_srcver}
 
 # Checksums (Update per release)
-_kernel_b2sum=${_kernel_b2sum:-7d109d528db5d5d746f6c4c21e7f46ca7ade14fb7474e12fb39ce64369b71c7be92715db86b48823cdf0670b86d41d1f633a69d2e87038f2800b756d1b375842}
-_config_b2sum=${_config_b2sum:-d1623bd0afd4bbf2f66e8eaa86b5bac76b53c92ce60af970d03b911b4362134754b1f1e7234a7583d1ef78c1fe9ef2a2dddeffafcccef6daa777db886defa637}
+_kernel_b2sum=${_kernel_b2sum:-dd6d5bf09ed0edafd56b8a4421aa9c431e3d169bb3701ad377240edc674ae49b3a92df396a3a2f4b791fbafb6391aeb62f488054285e7910d0c93e75531e214d}
+_config_b2sum=${_config_b2sum:-a037870de32fe2c4cb68a1a1ec8609bc8edfe049a9bd90337a7b2235d37994dacb5cf82928ce194d8d370b87728f0f715dca99387afeb22fcf723f5511211fa4}
+# b2sum of misc/dkms-clang.patch from the CachyOS patch repo (LLVM LTO builds).
+_dkms_clang_patch_b2sum=${_dkms_clang_patch_b2sum:-c992567bd7dd8553432be496ffa1c17e2f5ebe9c7edb51945cf977e1b742dd6517c210d8843bb82744ca704efd07f8027cd7dde41b50215ebd707a34aa81462e}
 
 # GPG keys for signature verification
 _validpgpkeys=(
     E18447AC260021D31F3FF6C4C8A2A4774B8B63C4  # Eric Naim <dnaim@cachyos.org>
     E8B9AA39F054E30E8290D492C3C4820857F654FE  # Peter Jung <admin@ptr1337.dev>
+    FA8F4EED8E0A3C02E087A18E886DC30D41BCA90F  # Peter Jung <ptr1337@cachyos.org>
 )
 
 _patchsource="https://raw.githubusercontent.com/cachyos/kernel-patches/master/${_major}"
@@ -136,6 +154,102 @@ if [ ${#MISSING_PACKAGES[@]} -gt 0 ]; then
     [[ ! $REPLY =~ ^[Yy]$ ]] && exit 1
 fi
 
+# CUDA 12.9 is the last toolkit for Pascal, and NVIDIA publishes 12.x only for
+# Ubuntu 24.04. With _cuda_download=yes, fetch the exact .debs from NVIDIA's
+# ubuntu2404 repo and verify the index signature and each file's SHA256. Nothing is
+# installed and no apt source is added: the verified .debs stay in
+# ${DOWNLOAD_DIR}/cuda-<ver> and the install command is printed. Their
+# dependencies resolve from Noble's own repositories.
+fetch_cuda_packages() {
+    if [ "$_build_nvidia" != "yes" ] || [ "$_cuda_setup" != "yes" ] || [ "$_cuda_download" != "yes" ]; then
+        return 0
+    fi
+    local pkg="$_cuda_meta"
+    local ver="${_cuda_ver/-/.}"
+    local cdir="${DOWNLOAD_DIR}/cuda-${ver}"
+    [ -f "${cdir}/.complete" ] && return 0
+    if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+        return 0
+    fi
+    if [ -x "/usr/local/cuda-${ver}/bin/nvcc" ]; then
+        return 0
+    fi
+    command -v python3 >/dev/null 2>&1 || print_error "python3 is required to resolve the CUDA package set"
+    local repo="https://developer.download.nvidia.com/compute/cuda/repos/${_cuda_repo_suite}/x86_64"
+    mkdir -p "$cdir"
+    print_info "Fetching NVIDIA's CUDA ${ver} repo index..."
+    wget -q -O "${cdir}/Packages.gz" "${repo}/Packages.gz" || print_error "Could not fetch ${repo}/Packages.gz"
+    wget -q -O "${cdir}/InRelease" "${repo}/InRelease" || print_error "Could not fetch ${repo}/InRelease"
+    gzip -dc "${cdir}/Packages.gz" > "${cdir}/Packages"
+    # Verify the index with the keyring shipped by this repo. The keyring package
+    # name carries its version, so take the current filename from the index.
+    local kdir="${cdir}/keyring"
+    mkdir -p "$kdir"
+    local kfile
+    kfile="$(awk -v RS='' '$1=="Package:" && $2=="cuda-keyring" {for(i=1;i<=NF;i++) if($i=="Filename:") print $(i+1)}' "${cdir}/Packages" | tail -n 1)"
+    [ -n "$kfile" ] || print_error "cuda-keyring not found in NVIDIA's index"
+    wget -q -O "${kdir}/cuda-keyring.deb" "${repo}/${kfile#./}" || print_error "Could not fetch ${kfile}"
+    dpkg-deb -x "${kdir}/cuda-keyring.deb" "${kdir}/root" || print_error "Could not extract cuda-keyring"
+    local keyring="${kdir}/root/usr/share/keyrings/cuda-archive-keyring.gpg"
+    if command -v gpgv >/dev/null 2>&1; then
+        gpgv --keyring "$keyring" "${cdir}/InRelease" >/dev/null 2>&1 || print_error "CUDA repo InRelease signature verification failed"
+    else
+        print_warning "gpgv is unavailable; CUDA repo signature not verified"
+    fi
+    python3 -I - "${cdir}/Packages" "$pkg" > "${cdir}/filelist.txt" <<'PY'
+import re, sys
+path, root = sys.argv[1], sys.argv[2]
+pkgs = {}
+for para in open(path, encoding="utf-8", errors="replace").read().split("\n\n"):
+    f = {}
+    for line in para.splitlines():
+        if not line or line[0] in " \t" or ":" not in line:
+            continue
+        k, v = line.split(":", 1)
+        f[k.strip()] = v.strip()
+    if f.get("Package"):
+        pkgs.setdefault(f["Package"], []).append(f)
+def dep_name(clause):
+    c = clause.split("|")[0].split(":")[0].strip()
+    m = re.match(r"([A-Za-z0-9.+_-]+)", c)
+    return m.group(1) if m else None
+seen, stack = set(), [root]
+while stack:
+    name = stack.pop()
+    if name in seen or name not in pkgs:
+        continue
+    seen.add(name)
+    st = pkgs[name][-1]
+    fn = st.get("Filename", "").lstrip("./")
+    print(fn, st.get("SHA256", ""))
+    for clause in st.get("Depends", "").split(","):
+        d = dep_name(clause)
+        if d in pkgs:
+            stack.append(d)
+PY
+    [ -s "${cdir}/filelist.txt" ] || print_error "Could not resolve ${pkg} from NVIDIA's index"
+    print_info "Downloading $(wc -l < "${cdir}/filelist.txt") CUDA packages..."
+    local fname sha out
+    while read -r fname sha; do
+        [ -n "$fname" ] || continue
+        out="${cdir}/$(basename "$fname")"
+        if [ ! -f "$out" ]; then
+            wget -q -O "$out" "${repo}/${fname}" || print_error "Failed to download ${fname}"
+        fi
+        if [ -n "$sha" ]; then
+            if ! printf '%s  %s\n' "$sha" "$out" | sha256sum -c --quiet -; then
+                rm -f "$out"
+                print_error "SHA256 mismatch for ${fname}"
+            fi
+        fi
+    done < "${cdir}/filelist.txt"
+    touch "${cdir}/.complete"
+    print_success "CUDA ${ver} packages verified in ${cdir}"
+    print_info "Install all build packages with: sudo ${BUILD_DIR}/install-debs.sh (generated at the end of the build)"
+}
+
+fetch_cuda_packages
+
 # Robust fakeroot restart
 if [[ $EUID -ne 0 && -z "$FAKEROOTKEY" ]]; then
     print_warning "Script not running under fakeroot."
@@ -179,7 +293,7 @@ print_info "Verifying kernel signature..."
 gpg --batch --verify "${DOWNLOAD_DIR}/${_srcname}.tar.gz.asc" "${DOWNLOAD_DIR}/${_srcname}.tar.gz" || print_error "Kernel signature verification failed!"
 
 if [ ! -f "${DOWNLOAD_DIR}/config" ]; then
-    wget -O "${DOWNLOAD_DIR}/config" "https://raw.githubusercontent.com/CachyOS/linux-cachyos/refs/heads/master/linux-cachyos-hardened/config"
+    wget -O "${DOWNLOAD_DIR}/config" "https://raw.githubusercontent.com/CachyOS/linux-cachyos/af447515c8989b02d1544c76bb1cdfdbe09a0946/linux-cachyos-hardened/config"
 fi
 [[ "$(b2sum "${DOWNLOAD_DIR}/config" | cut -d' ' -f1)" == "$_config_b2sum" ]] || print_error "Config b2sum mismatch"
 
@@ -192,7 +306,10 @@ esac
 [ "$_cpusched" = "hardened" ] && wget -q -N -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/0001-hardened.patch"
 [[ "$_cpusched" == "rt" || "$_cpusched" == "rt-bore" ]] && wget -q -N -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/0001-rt-i915.patch"
 [[ "$_use_llvm_lto" != "none" ]] && [ ! -f "${DOWNLOAD_DIR}/dkms-clang.patch" ] && wget -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/dkms-clang.patch"
-[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin fb48c76e17d3e0092fbba430a9eec1960e1b9961 --depth=1 && git -C "${SRC_DIR}/zfs" checkout fb48c76e17d3e0092fbba430a9eec1960e1b9961
+if [[ "$_use_llvm_lto" != "none" ]]; then
+    [[ "$(b2sum "${DOWNLOAD_DIR}/dkms-clang.patch" | cut -d' ' -f1)" == "$_dkms_clang_patch_b2sum" ]] || print_error "dkms-clang.patch b2sum mismatch"
+fi
+[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin ee9e4c47d2e1693b5c74ddceda8b528be3870b73 --depth=1 && git -C "${SRC_DIR}/zfs" checkout ee9e4c47d2e1693b5c74ddceda8b528be3870b73
 if [ "$_build_r8125" = "yes" ] && [ ! -d "${SRC_DIR}/r8125" ]; then
     if [ "$_r8125_src" = "oldtag" ]; then
         # Pin to 9.017.01 — last known-good before 9.018.00 link-flap regression
@@ -483,6 +600,17 @@ fix_permissions
 # ======================== PACKAGING ========================
 print_step "Step 10: Packaging"
 
+# Make the CUDA toolkit's nvcc available in login shells. The toolkit itself is
+# declared via package metadata (NVIDIA repo), not bundled into the kernel deb.
+install_cuda_profile() {
+    local pkgroot="$1"
+    mkdir -p "${pkgroot}/etc/profile.d"
+    cat > "${pkgroot}/etc/profile.d/cachyos-cuda.sh" <<'EOF'
+# Managed by the CachyOS NVIDIA kernel package
+export CUDA_HOME=/usr/local/cuda
+export PATH="$CUDA_HOME/bin:$PATH"
+EOF
+}
 # Generate dynamic description
 DESC="Linux ${KERNEL_VERSION} CachyOS kernel [${_cpusched^^} sched] [${_preempt} preempt] [${_HZ_ticks}Hz] [BBRv3]"
 [[ "$_use_llvm_lto" != "none" ]] && DESC+=" [Clang-${_use_llvm_lto^^} LTO]" || DESC+=" [GCC]"
