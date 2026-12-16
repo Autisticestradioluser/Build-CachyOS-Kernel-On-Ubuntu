@@ -50,7 +50,7 @@ _r8125_src=${_r8125_src:-v7}             # v7 (flap fix) or oldtag (9.017.01)
 _build_nvidia=${_build_nvidia:-no}       # build proprietary modules from the .run
 _blacklist_nouveau=${_blacklist_nouveau:-yes}  # keep nouveau from claiming the GPU
 _nv_userspace=${_nv_userspace:-yes}      # bundle matching user-space into the NVIDIA deb
-_nv_ver=580.196.07                       # driver version (must match the .run)
+_nv_ver=580.196.11                       # driver version (must match the .run)
 _nv_sha256=${_nv_sha256:-}               # optional sha256 pin for the .run
 _cuda_setup=${_cuda_setup:-yes}          # ship nvcc PATH profile + toolkit dependency
 _cuda_ver=${_cuda_ver:-12-9}             # 12.9 is the last toolkit targeting Pascal
@@ -80,7 +80,7 @@ print_step()    { echo -e "\n${GREEN}==>${NC} ${YELLOW}$1${NC}"; }
 
 # Kernel version info
 _major=7.3
-_minor=8
+_minor=9
 _tagrel=1
 pkgver=${_major}.${_minor}
 _stable=${_major}.${_minor}
@@ -89,7 +89,7 @@ _srcver=${_major}.${_minor}-${_tagrel}
 _srcname=cachyos-${_srcver}
 
 # Checksums (Update per release)
-_kernel_b2sum=${_kernel_b2sum:-2c4431a2b5033832bb934845977ee8a6355228b41527fd70e0c3dc51453344c639710f28718e503a880b2273d8c82af5976ff20b8aabb3c1a372e3f37de89864}
+_kernel_b2sum=${_kernel_b2sum:-dd6d5bf09ed0edafd56b8a4421aa9c431e3d169bb3701ad377240edc674ae49b3a92df396a3a2f4b791fbafb6391aeb62f488054285e7910d0c93e75531e214d}
 _config_b2sum=${_config_b2sum:-e6fc382da6b317f14b0ffe1e22e120ea8c9efa03a95ee58360765629b7b81f89e98f04349134232215ae0ff8aa10c2200a7551a3c3aeb1e5d1fb1e4c5673f0e9}
 # b2sum of misc/dkms-clang.patch from the CachyOS patch repo (LLVM LTO builds).
 _dkms_clang_patch_b2sum=${_dkms_clang_patch_b2sum:-c992567bd7dd8553432be496ffa1c17e2f5ebe9c7edb51945cf977e1b742dd6517c210d8843bb82744ca705efd07f8027cd7dde41b50215ebd707a34aa81462e}
@@ -98,6 +98,7 @@ _dkms_clang_patch_b2sum=${_dkms_clang_patch_b2sum:-c992567bd7dd8553432be496ffa1c
 _validpgpkeys=(
     E18447AC260021D31F3FF6C4C8A2A4774B8B63C4  # Eric Naim <dnaim@cachyos.org>
     E8B9AA39F054E30E8290D492C3C4820857F654FE  # Peter Jung <admin@ptr1337.dev>
+    FA8F4EED8E0A3C02E087A18E886DC30D41BCA90F  # Peter Jung <ptr1337@cachyos.org>
 )
 
 _patchsource="https://raw.githubusercontent.com/cachyos/kernel-patches/master/${_major}"
