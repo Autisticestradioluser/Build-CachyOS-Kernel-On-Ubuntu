@@ -72,7 +72,7 @@ case "$_cuda_ver" in
     12-*) _cuda_repo_suite=${_cuda_repo_suite:-ubuntu2404} ;;
     *)    _cuda_repo_suite=${_cuda_repo_suite:-ubuntu2604} ;;
 esac
-_nv_ver=580.196.07
+_nv_ver=580.196.11
 _nv_pkg="NVIDIA-Linux-x86_64-${_nv_ver}"
 _nv_sha256=${_nv_sha256:-}
 
@@ -82,7 +82,7 @@ _build_deb=${_build_deb:-yes}            # yes = build Debian .deb
 
 # Kernel version info
 _major=7.3
-_minor=6
+_minor=9
 _tagrel=1
 pkgver=${_major}.${_minor}
 _stable=${_major}.${_minor}
@@ -91,7 +91,7 @@ _srcver=${_major}.${_minor}-${_tagrel}
 _srcname=cachyos-${_srcver}
 
 # Checksums (Update per release)
-_kernel_b2sum=${_kernel_b2sum:-67e2a98ad5df5469afae493c34a3f2155932abb94b16c016a8782790bf3a305f91c03b126555294bd4f88d74952bb997f4839b5769980dafbcad08d0579ac7ea}
+_kernel_b2sum=${_kernel_b2sum:-dd6d5bf09ed0edafd56b8a4421aa9c431e3d169bb3701ad377240edc674ae49b3a92df396a3a2f4b791fbafb6391aeb62f488054285e7910d0c93e75531e214d}
 _config_b2sum=${_config_b2sum:-e6fc382da6b317f14b0ffe1e22e120ea8c9efa03a95ee58360765629b7b81f89e98f04349134232215ae0ff8aa10c2200a7551a3c3aeb1e5d1fb1e4c5673f0e9}
 # Matches upstream linux-cachyos b2sums[3]
 _dkms_clang_patch_b2sum=${_dkms_clang_patch_b2sum:-c992567bd7dd8553432be496ffa1c17e2f5ebe9c7edb51945cf977e1b742dd6517c210d8843bb82744ca705efd07f8027cd7dde41b50215ebd707a34aa81462e}
@@ -100,6 +100,7 @@ _dkms_clang_patch_b2sum=${_dkms_clang_patch_b2sum:-c992567bd7dd8553432be496ffa1c
 _validpgpkeys=(
     E18447AC260021D31F3FF6C4C8A2A4774B8B63C4  # Eric Naim <dnaim@cachyos.org>
     E8B9AA39F054E30E8290D492C3C4820857F654FE  # Peter Jung <admin@ptr1337.dev>
+    FA8F4EED8E0A3C02E087A18E886DC30D41BCA90F  # Peter Jung <ptr1337@cachyos.org>
 )
 
 _patchsource="https://raw.githubusercontent.com/cachyos/kernel-patches/master/${_major}"
@@ -398,7 +399,7 @@ esac
 if [[ "$_use_llvm_lto" != "none" ]]; then
     [[ "$(b2sum "${DOWNLOAD_DIR}/dkms-clang.patch" | cut -d' ' -f1)" == "$_dkms_clang_patch_b2sum" ]] || print_error "dkms-clang.patch b2sum mismatch"
 fi
-[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin fb48c76e17d3e0092fbba430a9eec1960e1b9961 --depth=1 && git -C "${SRC_DIR}/zfs" checkout fb48c76e17d3e0092fbba430a9eec1960e1b9961
+[ "$_build_zfs" = "yes" ] && [ ! -d "${SRC_DIR}/zfs" ] && git clone --depth=1 https://github.com/cachyos/zfs.git "${SRC_DIR}/zfs" && git -C "${SRC_DIR}/zfs" fetch origin ee9e4c47d2e1693b5c74ddceda8b528be3870b73 --depth=1 && git -C "${SRC_DIR}/zfs" checkout ee9e4c47d2e1693b5c74ddceda8b528be3870b73
 if [ "$_build_r8125" = "yes" ] && [ ! -d "${SRC_DIR}/r8125" ]; then
     if [ "$_r8125_src" = "oldtag" ]; then
         # Pin to 9.017.01 — last known-good before 9.018.00 link-flap regression
