@@ -37,10 +37,6 @@ _use_gcc_suffix=${_use_gcc_suffix:-no}
 _use_kcfi=${_use_kcfi:-no}
 _build_zfs=${_build_zfs:-no}
 _build_debug=${_build_debug:-no}         # yes = build & package headers
-_autofdo=${_autofdo:-no}
-_autofdo_profile_name=${_autofdo_profile_name:-}
-_propeller=${_propeller:-no}
-_propeller_profiles=${_propeller_profiles:-no}
 _build_r8125=${_build_r8125:-yes}
 # r8125 source: "v7" (default, flap fix) or "oldtag" to pin to the
 # last known-good version before the 9.018.00 regression
@@ -73,7 +69,7 @@ _build_deb=${_build_deb:-yes}            # yes = build Debian .deb
 
 # Kernel version info
 _major=7.3
-_minor=9
+_minor=10
 _tagrel=1
 pkgver=${_major}.${_minor}
 _stable=${_major}.${_minor}
@@ -82,7 +78,7 @@ _srcver=${_major}.${_minor}-${_tagrel}
 _srcname=cachyos-${_srcver}
 
 # Checksums (Update per release)
-_kernel_b2sum=${_kernel_b2sum:-dd6d5bf09ed0edafd56b8a4421aa9c431e3d169bb3701ad377240edc674ae49b3a92df396a3a2f4b791fbafb6391aeb62f488054285e7910d0c93e75531e214d}
+_kernel_b2sum=${_kernel_b2sum:-2b3b4456bee9b7d19fc05727e32f87cdd0fc2a13bea7101ada416947a0e44ecf7d1c5ce1034fce02a51555178cc70ea61c37949e1f5f32c75b1fefc5542fdc14}
 _config_b2sum=${_config_b2sum:-a037870de32fe2c4cb68a1a1ec8609bc8edfe049a9bd90337a7b2235d37994dacb5cf82928ce194d8d370b87728f0f715dca99387afeb22fcf723f5511211fa4}
 # b2sum of misc/dkms-clang.patch from the CachyOS patch repo (LLVM LTO builds).
 _dkms_clang_patch_b2sum=${_dkms_clang_patch_b2sum:-c992567bd7dd8553432be496ffa1c17e2f5ebe9c7edb51945cf977e1b742dd6517c210d8843bb82744ca705efd07f8027cd7dde41b50215ebd707a34aa81462e}
@@ -155,7 +151,7 @@ if [ "$_cpusched" != "rt" ] && [ "$_cpusched" != "rt-bore" ]; then
     REQUIRED_PACKAGES+=(rustc rust-src bindgen)
 fi
 if [[ "$_use_llvm_lto" == "thin" || "$_use_llvm_lto" == "full" || "$_use_llvm_lto" == "thin-dist" ]]; then
-    REQUIRED_PACKAGES+=(clang-21 llvm-21 lld-21 libclang-21-dev)
+    REQUIRED_PACKAGES+=(clang-23 llvm-23 lld-23 libclang-23-dev)
 fi
 [[ "$_build_archpkg" == "yes" ]] && REQUIRED_PACKAGES+=(libarchive-tools)
 [[ "$_build_deb" == "yes" ]] && REQUIRED_PACKAGES+=(dpkg-dev)
@@ -390,7 +386,7 @@ fi
 print_step "Step 7: Configuring Kernel"
 cp "${DOWNLOAD_DIR}/config" .config
 BUILD_FLAGS=()
-[[ "$_use_llvm_lto" != "none" ]] && BUILD_FLAGS=(CC=clang-21 LD=ld.lld-21 LLVM=-21 LLVM_IAS=1)
+[[ "$_use_llvm_lto" != "none" ]] && BUILD_FLAGS=(CC=clang-23 LD=ld.lld-23 LLVM=-23 LLVM_IAS=1)
 
 [ -n "$_processor_opt" ] && MARCH="${_processor_opt^^}" && case "$MARCH" in
     GENERIC_V[1-4]) scripts/config -e GENERIC_CPU -d MZEN4 -d X86_NATIVE_CPU --set-val X86_64_VERSION "${MARCH//GENERIC_V}" ;;
