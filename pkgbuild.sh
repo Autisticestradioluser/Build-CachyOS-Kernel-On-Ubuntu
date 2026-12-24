@@ -98,16 +98,19 @@ _eac_sbsign_cert=${_eac_sbsign_cert:-}
 # Both have to be set. With _eac enabled, the build stops without them, so that
 # no unsigned EAC kernel gets packaged.
 # _eac_sbsign_key is either a PEM key file or a PKCS#11 URI of a key on a
-# hardware token. PKCS#11 keys load through the libp11 OpenSSL provider;
-# PKCS11_MODULE_PATH selects the token's module (default: p11-kit-proxy).
+# hardware token. PEM keys are signed with the default OpenSSL provider; the
+# distro's sbsigntool (0.9.4 on Noble) does not support --provider, so PKCS#11
+# URI keys require sbsigntools >= 0.9.5 and cannot be used with it as-is.
 _eac_sbsign_args=()
 if [ -n "${_eac_sbsign_key}" ] && [ -n "${_eac_sbsign_cert}" ]; then
     [ -e "${_eac_sbsign_cert}" ] || print_error "Failed to find file ${_eac_sbsign_cert}"
     _eac_sbsign_cert="$(realpath "${_eac_sbsign_cert}")"
     if [[ "${_eac_sbsign_key}" = pkcs11:* ]]; then
-        # OpenSSL 4 dropped ENGINEs, use the libp11 provider. Loading a
-        # provider explicitly disables the implicit default one, so load both.
-        _eac_sbsign_args=(--provider default --provider pkcs11prov)
+        # OpenSSL 3 dropped ENGINEs; sbsign on Noble (sbsigntool 0.9.4) does not
+        # support --provider at all and cannot load pkcs11: URIs, so PKCS#11
+        # token keys need sbsigntools >= 0.9.5 and fail on this distro. Fail
+        # fast here rather than at signing time with a cryptic sbsign error.
+        print_error "PKCS#11 URI key requires sbsigntools >= 0.9.5 with --provider support; distro sbsigntool 0.9.4 cannot load it. Use a PEM key file (_eac_sbsign_key) for EAC signing."
     else
         [ -e "${_eac_sbsign_key}" ] || print_error "Failed to find file ${_eac_sbsign_key}"
         _eac_sbsign_key="$(realpath "${_eac_sbsign_key}")"
@@ -186,6 +189,7 @@ if [[ "$_use_llvm_lto" == "thin" || "$_use_llvm_lto" == "full" || "$_use_llvm_lt
 fi
 [[ "$_build_archpkg" == "yes" ]] && REQUIRED_PACKAGES+=(libarchive-tools)
 [[ "$_build_deb" == "yes" ]] && REQUIRED_PACKAGES+=(dpkg-dev)
+[[ "$_eac" == "yes" ]] && REQUIRED_PACKAGES+=(sbsigntool)
 
 MISSING_PACKAGES=()
 for pkg in "${REQUIRED_PACKAGES[@]}"; do
@@ -370,7 +374,15 @@ fi
 if [ "$_build_r8125" = "yes" ]; then
     print_info "Applying RtlTool patch (Remove-rtltool):"
     [ ! -f "${DOWNLOAD_DIR}/0001-Remove-rtltool.patch" ] && wget -P "${DOWNLOAD_DIR}" "${_patchsource}/misc/r8125/0001-Remove-rtltool.patch"
-    patch -Np1 -d "${SRC_DIR}/r8125" < "${DOWNLOAD_DIR}/0001-Remove-rtltool.patch" || true
+    # Idempotent: skip only when the Makefile exists and rtltool.o is already
+    # gone (patch exits 1 with "Reversed (or previously applied)" on re-runs).
+    # A missing source tree or a failed patch still aborts the build (set -e),
+    # since the rtltool removal is required for EAC lockdown compatibility.
+    if grep -q "rtltool.o" "${SRC_DIR}/r8125/src/Makefile" 2>/dev/null || [ ! -f "${SRC_DIR}/r8125/src/Makefile" ]; then
+        patch -Np1 -d "${SRC_DIR}/r8125" < "${DOWNLOAD_DIR}/0001-Remove-rtltool.patch"
+    else
+        print_info "RtlTool patch already applied"
+    fi
 fi
 
 if [ "$_build_nvidia" = "yes" ]; then
@@ -494,11 +506,21 @@ esac
 scripts/config -e USER_NS
 
 # EAC lockdown (Easy Anti-Cheat)
+#
+# The EAC boot entry must set these on the kernel command line (EAC checks the
+# measured command line for them):
+#   lockdown=integrity lsm=landlock,lockdown,yama,integrity,bpf
+#   iommu.passthrough=0 intel_iommu=on module.sig_enforce=1
+#   sysctl.kernel.kexec_load_disabled=1
 if [ "$_eac" = "yes" ]; then
     scripts/config -e SECURITY_LOCKDOWN_LSM
     scripts/config -e SECURITY_LOCKDOWN_LSM_EARLY
     scripts/config -e BPF_LSM
-    scripts/config -e LOCK_DOWN_KERNEL_FORCE_INTEGRITY
+    # Lock down in integrity mode: force off NONE/CONFIDENTIALITY so INTEGRITY
+    # actually takes effect, then arm lockdown before early params parse.
+    scripts/config -d LOCK_DOWN_KERNEL_FORCE_NONE \
+        -e LOCK_DOWN_KERNEL_FORCE_INTEGRITY \
+        -d LOCK_DOWN_KERNEL_FORCE_CONFIDENTIALITY
     scripts/config -e MODULE_SIG
     scripts/config -e MODULE_SIG_ALL
     scripts/config -e MODULE_SIG_FORCE
@@ -508,18 +530,44 @@ if [ "$_eac" = "yes" ]; then
     scripts/config -e INTEL_IOMMU_DEFAULT_ON
     scripts/config -d IOMMU_DEFAULT_PASSTHROUGH
     scripts/config -d PCI_ACS_OVERRIDE
+    # ACPI tables from the initramfs load before the lockdown hook registers,
+    # and the initramfs is not signed, so disable ACPI_TABLE_UPGRADE.
+    scripts/config -d ACPI_TABLE_UPGRADE
+
+    # SBAT section for shim-based Secure Boot revocation
+    printf '%s\n' \
+        'sbat,1,SBAT Version,sbat,1,https://github.com/rhboot/shim/blob/main/SBAT.md' \
+        "linux,1,The Linux Developers,linux,${pkgver},https://www.kernel.org" \
+        "linux.cachyos,1,CachyOS,linux-cachyos-eac,${pkgver}-${pkgrel},https://cachyos.org" \
+        > "${SRC_DIR}/${_srcname}/sbat.csv"
+    scripts/config --set-str EFI_SBAT_FILE "${SRC_DIR}/${_srcname}/sbat.csv"
 fi
 
-[ "$_use_current" = "yes" ] && [ -f /proc/config.gz ] && zcat /proc/config.gz > .config
+if [ "$_use_current" = "yes" ]; then
+    if [ -s /proc/config.gz ]; then
+        print_info "Extracting config from /proc/config.gz..."
+        zcat /proc/config.gz > .config
+    else
+        print_error "Your kernel was not compiled with IKPROC! You cannot read the current config! Aborting!"
+    fi
+fi
 [ "$_localmodcfg" = "yes" ] && [ -e "$_localmodcfg_path" ] && make "${BUILD_FLAGS[@]}" LSMOD="${_localmodcfg_path}" localmodconfig
 
 make "${BUILD_FLAGS[@]}" olddefconfig
 
-# Post-olddefconfig EAC verification: CONFIG_LSM must contain bpf
+# Post-olddefconfig EAC verification: CONFIG_LSM must contain bpf and every
+# EAC symbol must have survived olddefconfig (and any _use_current import).
 if [ "$_eac" = "yes" ]; then
-    if ! grep -q 'CONFIG_LSM.*bpf' .config; then
-        print_error "EAC requires CONFIG_LSM to contain bpf — config verification failed."
-    fi
+    grep -q '^CONFIG_LSM=".*bpf' .config || print_error "EAC requires CONFIG_LSM to contain bpf — config verification failed."
+    for opt in LOCK_DOWN_KERNEL_FORCE_INTEGRITY SECURITY_LOCKDOWN_LSM_EARLY BPF_LSM \
+               MODULE_SIG_FORCE INTEL_IOMMU_DEFAULT_ON; do
+        grep -q "^CONFIG_${opt}=y" .config || print_error "CONFIG_${opt} is not enabled — EAC config verification failed."
+    done
+    for opt in HIBERNATION IOMMU_DEFAULT_PASSTHROUGH INTEGRITY_MACHINE_KEYRING ACPI_TABLE_UPGRADE; do
+        if grep -q "^CONFIG_${opt}=y" .config; then
+            print_error "CONFIG_${opt} is still enabled — EAC config verification failed."
+        fi
+    done
 fi
 
 make -s kernelrelease > version
@@ -626,6 +674,8 @@ sign_modules() {
         local hash_algo="$(grep -Po 'CONFIG_MODULE_SIG_HASH="\K[^"]*' .config)"
         if [ -f "$sign_script" ] && [ -f "$sign_key" ] && [ -f "$sign_cert" ]; then
             find "$moduledir" -type f -name '*.ko' -print -exec "${sign_script}" "${hash_algo}" "${sign_key}" "${sign_cert}" '{}' \;
+        elif grep -q "CONFIG_MODULE_SIG_FORCE=y" .config; then
+            print_warning "MODULE_SIG_FORCE=y but signing key/cert missing; unsigned out-of-tree modules will not load under lockdown."
         fi
     fi
 }
